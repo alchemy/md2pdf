@@ -8,6 +8,8 @@ import (
 	"github.com/signintech/gopdf"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/extension"
+	east "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/text"
 )
 
@@ -33,6 +35,8 @@ const (
 	listIndent         = 20.0
 	codeBlockPadding   = 8.0
 	hrHeight           = 1.0
+	tableCellPadding   = 5.0
+	tableBorderWidth   = 0.5
 )
 
 // Option configures the converter.
@@ -97,6 +101,13 @@ type renderer struct {
 	hasItalic     bool
 	hasBoldItalic bool
 	hasMono       bool
+
+	// Table state
+	inTable      bool
+	tableColW    []float64        // computed column widths
+	tableAlign   []east.Alignment // column alignments
+	tableCellIdx int              // current cell index within a row
+	tableIsHead  bool             // currently rendering header row
 }
 
 func (r *renderer) setFont(style string, size float64) {
@@ -187,6 +198,83 @@ func splitWords(s string) []string {
 		words = append(words, string(current))
 	}
 	return words
+}
+
+// collectCellText extracts the plain-text content of a table cell.
+func (r *renderer) collectCellText(cell ast.Node) string {
+	var buf bytes.Buffer
+	for child := cell.FirstChild(); child != nil; child = child.NextSibling() {
+		r.collectText(child, &buf)
+	}
+	return buf.String()
+}
+
+func (r *renderer) collectText(node ast.Node, buf *bytes.Buffer) {
+	switch n := node.(type) {
+	case *ast.Text:
+		seg := n.Segment
+		buf.Write(r.source[seg.Start:seg.Stop])
+	case *ast.String:
+		buf.Write(n.Value)
+	case *ast.CodeSpan:
+		for child := n.FirstChild(); child != nil; child = child.NextSibling() {
+			r.collectText(child, buf)
+		}
+		return // don't recurse children again
+	}
+	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+		r.collectText(child, buf)
+	}
+}
+
+// precomputeTableColumns measures every cell and returns column widths that fit
+// within the available page width. Each column gets at least its header width,
+// then remaining space is distributed proportionally to the widest content.
+func (r *renderer) precomputeTableColumns(table *east.Table) []float64 {
+	numCols := len(table.Alignments)
+	if numCols == 0 {
+		return nil
+	}
+	maxW := make([]float64, numCols)
+
+	// Save/restore font state so measurement doesn't disturb rendering.
+	prevStyle, prevSize := r.fontStyle, r.fontSize
+	r.setFont("regular", defaultFontSize)
+
+	for row := table.FirstChild(); row != nil; row = row.NextSibling() {
+		col := 0
+		for cell := row.FirstChild(); cell != nil; cell = cell.NextSibling() {
+			if col >= numCols {
+				break
+			}
+			txt := r.collectCellText(cell)
+			w := r.textWidth(txt) + tableCellPadding*2
+			if w > maxW[col] {
+				maxW[col] = w
+			}
+			col++
+		}
+	}
+	r.setFont(prevStyle, prevSize)
+
+	available := pageWidth - marginLeft - marginRight
+	total := 0.0
+	for _, w := range maxW {
+		total += w
+	}
+	if total <= available {
+		// Distribute leftover space proportionally.
+		extra := available - total
+		for i := range maxW {
+			maxW[i] += extra * (maxW[i] / total)
+		}
+	} else {
+		// Shrink proportionally to fit.
+		for i := range maxW {
+			maxW[i] = maxW[i] / total * available
+		}
+	}
+	return maxW
 }
 
 func (r *renderer) renderNode(node ast.Node, entering bool) {
@@ -397,6 +485,139 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 			r.curX = marginLeft
 		}
 
+	case *east.Table:
+		if entering {
+			r.curY += paragraphSpacing
+			r.inTable = true
+			r.tableAlign = n.Alignments
+			r.tableColW = r.precomputeTableColumns(n)
+		} else {
+			r.inTable = false
+			r.tableColW = nil
+			r.tableAlign = nil
+			r.curY += paragraphSpacing
+			r.curX = marginLeft
+		}
+
+	case *east.TableHeader:
+		if entering {
+			r.tableIsHead = true
+			r.tableCellIdx = 0
+			r.curX = marginLeft
+			r.ensureSpace(r.lineHeight() + tableCellPadding*2)
+		} else {
+			// Draw header row background and borders.
+			rowH := r.lineHeight() + tableCellPadding*2
+			rowY := r.curY
+			r.pdf.SetFillColor(230, 230, 230)
+			r.pdf.RectFromUpperLeftWithStyle(marginLeft, rowY, pageWidth-marginLeft-marginRight, rowH, "F")
+			r.pdf.SetFillColor(0, 0, 0)
+
+			// Re-render header text on top of background.
+			r.setFont("bold", defaultFontSize)
+			x := marginLeft
+			col := 0
+			for cell := n.FirstChild(); cell != nil; cell = cell.NextSibling() {
+				if col >= len(r.tableColW) {
+					break
+				}
+				colW := r.tableColW[col]
+				txt := r.collectCellText(cell)
+				tw := r.textWidth(txt)
+				var textX float64
+				align := east.AlignLeft
+				if col < len(r.tableAlign) {
+					align = r.tableAlign[col]
+				}
+				switch align {
+				case east.AlignCenter:
+					textX = x + (colW-tw)/2
+				case east.AlignRight:
+					textX = x + colW - tableCellPadding - tw
+				default:
+					textX = x + tableCellPadding
+				}
+				r.pdf.SetX(textX)
+				r.pdf.SetY(rowY + tableCellPadding)
+				_ = r.pdf.Cell(nil, txt)
+				x += colW
+				col++
+			}
+			r.setFont("regular", defaultFontSize)
+
+			// Draw cell borders for header.
+			r.pdf.SetLineWidth(tableBorderWidth)
+			r.pdf.SetStrokeColor(180, 180, 180)
+			x = marginLeft
+			for _, colW := range r.tableColW {
+				r.pdf.RectFromUpperLeftWithStyle(x, rowY, colW, rowH, "D")
+				x += colW
+			}
+			r.pdf.SetStrokeColor(0, 0, 0)
+
+			r.curY += rowH
+			r.curX = marginLeft
+			r.tableIsHead = false
+		}
+
+	case *east.TableRow:
+		if entering {
+			r.tableCellIdx = 0
+			r.curX = marginLeft
+			r.ensureSpace(r.lineHeight() + tableCellPadding*2)
+		} else {
+			rowH := r.lineHeight() + tableCellPadding*2
+			rowY := r.curY
+
+			// Render body row text.
+			r.setFont("regular", defaultFontSize)
+			x := marginLeft
+			col := 0
+			for cell := n.FirstChild(); cell != nil; cell = cell.NextSibling() {
+				if col >= len(r.tableColW) {
+					break
+				}
+				colW := r.tableColW[col]
+				txt := r.collectCellText(cell)
+				tw := r.textWidth(txt)
+				var textX float64
+				align := east.AlignLeft
+				if col < len(r.tableAlign) {
+					align = r.tableAlign[col]
+				}
+				switch align {
+				case east.AlignCenter:
+					textX = x + (colW-tw)/2
+				case east.AlignRight:
+					textX = x + colW - tableCellPadding - tw
+				default:
+					textX = x + tableCellPadding
+				}
+				r.pdf.SetX(textX)
+				r.pdf.SetY(rowY + tableCellPadding)
+				_ = r.pdf.Cell(nil, txt)
+				x += colW
+				col++
+			}
+
+			// Draw cell borders.
+			r.pdf.SetLineWidth(tableBorderWidth)
+			r.pdf.SetStrokeColor(180, 180, 180)
+			x = marginLeft
+			for _, colW := range r.tableColW {
+				r.pdf.RectFromUpperLeftWithStyle(x, rowY, colW, rowH, "D")
+				x += colW
+			}
+			r.pdf.SetStrokeColor(0, 0, 0)
+
+			r.curY += rowH
+			r.curX = marginLeft
+		}
+
+	case *east.TableCell:
+		// Cell content is rendered in the TableHeader/TableRow exit handlers above,
+		// so we skip inline rendering here to avoid double-drawing.
+
 	case *ast.HTMLBlock, *ast.RawHTML:
 		// skip raw HTML
 	}
@@ -454,8 +675,8 @@ func (c *Converter) Convert(src io.Reader, w io.Writer) error {
 
 	r.setFont("regular", defaultFontSize)
 
-	parser := goldmark.DefaultParser()
-	doc := parser.Parse(text.NewReader(mdBytes))
+	md := goldmark.New(goldmark.WithExtensions(extension.Table))
+	doc := md.Parser().Parse(text.NewReader(mdBytes))
 
 	_ = ast.Walk(doc, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
 		// Skip children of code spans — handled inline
@@ -470,6 +691,14 @@ func (c *Converter) Convert(src io.Reader, w io.Writer) error {
 				r.renderNode(node, entering)
 			}
 			return ast.WalkSkipChildren, nil
+		}
+		// Skip children of table header/row — cells are rendered in exit handler
+		if node.Kind() == east.KindTableHeader || node.Kind() == east.KindTableRow {
+			r.renderNode(node, entering)
+			if entering {
+				return ast.WalkSkipChildren, nil
+			}
+			return ast.WalkContinue, nil
 		}
 		r.renderNode(node, entering)
 		return ast.WalkContinue, nil
