@@ -14,3 +14,6 @@ md2pdf
 # OS
 .DS_Store
 Thumbs.db
+
+# Test data
+test-data/

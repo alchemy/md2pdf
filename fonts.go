@@ -13,7 +13,10 @@ type fontCandidate struct {
 
 // discoverFonts finds system TTF fonts, returning the first complete candidate found.
 func discoverFonts() fontCandidate {
-	dirs := fontDirs()
+	return discoverFontsInDirs(fontDirs())
+}
+
+func discoverFontsInDirs(dirs []string) fontCandidate {
 
 	// Preferred font families in order, with their file names.
 	families := []fontCandidate{
@@ -37,6 +40,20 @@ func discoverFonts() fontCandidate {
 			italic:     "LiberationSans-Italic.ttf",
 			boldItalic: "LiberationSans-BoldItalic.ttf",
 			mono:       "LiberationMono-Regular.ttf",
+		},
+		{
+			regular:    "arial.ttf",
+			bold:       "arialbd.ttf",
+			italic:     "ariali.ttf",
+			boldItalic: "arialbi.ttf",
+			mono:       "consola.ttf",
+		},
+		{
+			regular:    "segoeui.ttf",
+			bold:       "segoeuib.ttf",
+			italic:     "segoeuii.ttf",
+			boldItalic: "segoeuiz.ttf",
+			mono:       "consola.ttf",
 		},
 	}
 
@@ -95,8 +112,11 @@ func findFamily(dirs []string, fam fontCandidate) fontCandidate {
 }
 
 func tryFont(dir, name string) string {
+	if name == "" {
+		return ""
+	}
 	p := filepath.Join(dir, name)
-	if _, err := os.Stat(p); err == nil {
+	if info, err := os.Stat(p); err == nil && !info.IsDir() {
 		return p
 	}
 	return ""
