@@ -1,58 +1,96 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/alchemy/md2pdf"
 )
 
-func main() {
-	if len(os.Args) < 3 {
-		fmt.Fprintf(os.Stderr, "usage: md2pdf <input.md> <output.pdf> [--regular <font.ttf>] [--bold <font.ttf>] [--italic <font.ttf>] [--mono <font.ttf>]\n")
-		os.Exit(1)
-	}
+const usage = `usage: md2pdf <input.md> <output.pdf> [flags]
 
-	inputPath := os.Args[1]
-	outputPath := os.Args[2]
+Flags may appear before or after the file names.
+`
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stderr))
+}
+
+// run executes the CLI and returns the process exit code: 0 on success,
+// 1 on conversion or I/O errors, 2 on usage errors.
+func run(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("md2pdf", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprint(stderr, usage)
+		fs.PrintDefaults()
+	}
+	regular := fs.String("regular", "", "regular TTF `font` (default: discovered system font)")
+	bold := fs.String("bold", "", "bold TTF `font`")
+	italic := fs.String("italic", "", "italic TTF `font`")
+	boldItalic := fs.String("bold-italic", "", "bold-italic TTF `font`")
+	mono := fs.String("mono", "", "monospace TTF `font` for code")
+
+	// The flag package stops at the first positional argument, so parse in a
+	// loop to accept flags on either side of the file names.
+	var files []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return 2 // flag package already printed the error and usage
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		files = append(files, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(files) != 2 {
+		fmt.Fprintf(stderr, "md2pdf: expected 2 file arguments, got %d\n", len(files))
+		fs.Usage()
+		return 2
+	}
+	inputPath, outputPath := files[0], files[1]
 
 	var opts []md2pdf.Option
-	for i := 3; i < len(os.Args)-1; i += 2 {
-		switch os.Args[i] {
-		case "--regular":
-			opts = append(opts, md2pdf.WithRegularFont(os.Args[i+1]))
-		case "--bold":
-			opts = append(opts, md2pdf.WithBoldFont(os.Args[i+1]))
-		case "--italic":
-			opts = append(opts, md2pdf.WithItalicFont(os.Args[i+1]))
-		case "--bold-italic":
-			opts = append(opts, md2pdf.WithBoldItalicFont(os.Args[i+1]))
-		case "--mono":
-			opts = append(opts, md2pdf.WithMonoFont(os.Args[i+1]))
-		default:
-			fmt.Fprintf(os.Stderr, "unknown flag: %s\n", os.Args[i])
-			os.Exit(1)
+	for _, f := range []struct {
+		path string
+		opt  func(string) md2pdf.Option
+	}{
+		{*regular, md2pdf.WithRegularFont},
+		{*bold, md2pdf.WithBoldFont},
+		{*italic, md2pdf.WithItalicFont},
+		{*boldItalic, md2pdf.WithBoldItalicFont},
+		{*mono, md2pdf.WithMonoFont},
+	} {
+		if f.path != "" {
+			opts = append(opts, f.opt(f.path))
 		}
 	}
 
-	conv := md2pdf.New(opts...)
-
 	in, err := os.Open(inputPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error opening input: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "md2pdf: %v\n", err)
+		return 1
 	}
 	defer in.Close()
 
-	out, err := os.Create(outputPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error creating output: %v\n", err)
-		os.Exit(1)
+	// Render fully in memory first so a failed conversion never leaves an
+	// empty or truncated output file behind.
+	var buf bytes.Buffer
+	if err := md2pdf.New(opts...).Convert(in, &buf); err != nil {
+		fmt.Fprintf(stderr, "md2pdf: %v\n", err)
+		return 1
 	}
-	defer out.Close()
-
-	if err := conv.Convert(in, out); err != nil {
-		fmt.Fprintf(os.Stderr, "error converting: %v\n", err)
-		os.Exit(1)
+	if err := os.WriteFile(outputPath, buf.Bytes(), 0o644); err != nil {
+		fmt.Fprintf(stderr, "md2pdf: %v\n", err)
+		return 1
 	}
+	return 0
 }

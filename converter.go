@@ -37,6 +37,8 @@ const (
 	headingSpaceAfter  = 6.0
 	listIndent         = 20.0
 	blockquoteIndent   = 20.0
+	quoteBarOffset     = 4.0 // bar x relative to the quote's outer edge
+	quoteBarWidth      = 2.0
 	codeBlockPadding   = 8.0
 	codeTabWidth       = 4
 	hrHeight           = 1.0
@@ -97,6 +99,21 @@ type listState struct {
 	next    int  // number of the next ordered item
 }
 
+// quoteSpan tracks where an open blockquote's content starts and ends, so
+// its bar can be drawn when the quote closes.
+type quoteSpan struct {
+	started            bool
+	startPage, endPage int
+	startY, endY       float64
+}
+
+// quoteBar is one drawn segment of a blockquote bar (one per page spanned).
+type quoteBar struct {
+	page   int
+	x      float64
+	y1, y2 float64
+}
+
 // drawCall records one piece of text placed on the page. It exists so tests
 // can verify layout without parsing the generated PDF.
 type drawCall struct {
@@ -115,8 +132,10 @@ type renderer struct {
 	fontStyle  string // "regular", "bold", "italic", "bold-italic", "mono"
 	page       int
 	lists      []listState
-	quoteDepth int      // nesting depth of blockquotes
-	styleStack []string // font styles to restore when emphasis ends
+	quoteDepth int // nesting depth of blockquotes
+	quotes     []quoteSpan
+	quoteBars  []quoteBar // bars drawn so far (inspected by tests)
+	styleStack []string   // font styles to restore when emphasis ends
 
 	hasBold       bool
 	hasItalic     bool
@@ -124,6 +143,7 @@ type renderer struct {
 	hasMono       bool
 
 	// Table state
+	tableLeft  float64          // x of the table's left edge
 	tableColW  []float64        // computed column widths
 	tableAlign []east.Alignment // column alignments
 
@@ -234,6 +254,48 @@ func (r *renderer) drawText(x, y float64, s string) {
 	r.pdf.SetX(x)
 	r.pdf.SetY(y)
 	_ = r.pdf.Cell(nil, s)
+	r.markQuoteContent(y, y+r.fontSize*1.2)
+}
+
+// markQuoteContent extends every open blockquote to cover y1..y2 on the
+// current page.
+func (r *renderer) markQuoteContent(y1, y2 float64) {
+	for i := range r.quotes {
+		q := &r.quotes[i]
+		if !q.started {
+			q.started, q.startPage, q.startY = true, r.page, y1
+		}
+		if r.page > q.endPage || (r.page == q.endPage && y2 > q.endY) {
+			q.endPage, q.endY = r.page, y2
+		}
+	}
+}
+
+// drawQuoteBar draws the vertical bar beside a closed blockquote, one segment
+// per page it spans, then returns to the current page.
+func (r *renderer) drawQuoteBar(q quoteSpan, x float64) {
+	if !q.started {
+		return // empty quote
+	}
+	r.pdf.SetLineWidth(quoteBarWidth)
+	r.pdf.SetStrokeColor(200, 200, 200)
+	for p := q.startPage; p <= q.endPage; p++ {
+		y1, y2 := marginTop, pageHeight-marginBottom
+		if p == q.startPage {
+			y1 = q.startY
+		}
+		if p == q.endPage {
+			y2 = q.endY
+		}
+		if y2 <= y1 {
+			continue
+		}
+		_ = r.pdf.SetPage(p)
+		r.pdf.Line(x, y1, x, y2)
+		r.quoteBars = append(r.quoteBars, quoteBar{page: p, x: x, y1: y1, y2: y2})
+	}
+	_ = r.pdf.SetPage(r.page)
+	r.pdf.SetStrokeColor(0, 0, 0)
 }
 
 // fitPrefix returns the byte length of the longest rune-aligned prefix of s
@@ -394,7 +456,7 @@ func (r *renderer) precomputeTableColumns(table *east.Table) []float64 {
 	}
 	r.setFont(prevStyle, prevSize)
 
-	available := pageWidth - marginLeft - marginRight
+	available := pageWidth - r.blockLeft() - marginRight
 	total, minTotal := 0.0, 0.0
 	for i := range maxW {
 		total += maxW[i]
@@ -450,11 +512,11 @@ func (r *renderer) renderTableRow(row ast.Node, header bool) {
 
 	if header {
 		r.pdf.SetFillColor(230, 230, 230)
-		r.pdf.RectFromUpperLeftWithStyle(marginLeft, rowY, pageWidth-marginLeft-marginRight, rowH, "F")
+		r.pdf.RectFromUpperLeftWithStyle(r.tableLeft, rowY, pageWidth-r.tableLeft-marginRight, rowH, "F")
 		r.pdf.SetFillColor(0, 0, 0)
 	}
 
-	x := marginLeft
+	x := r.tableLeft
 	for col, lines := range cells {
 		colW := r.tableColW[col]
 		align := east.AlignLeft
@@ -479,15 +541,16 @@ func (r *renderer) renderTableRow(row ast.Node, header bool) {
 
 	r.pdf.SetLineWidth(tableBorderWidth)
 	r.pdf.SetStrokeColor(180, 180, 180)
-	x = marginLeft
+	x = r.tableLeft
 	for _, colW := range r.tableColW {
 		r.pdf.RectFromUpperLeftWithStyle(x, rowY, colW, rowH, "D")
 		x += colW
 	}
 	r.pdf.SetStrokeColor(0, 0, 0)
 
+	r.markQuoteContent(rowY, rowY+rowH)
 	r.curY += rowH
-	r.curX = marginLeft
+	r.curX = r.blockLeft()
 	r.setFont("regular", defaultFontSize)
 }
 
@@ -511,6 +574,7 @@ func (r *renderer) renderCode(lines *text.Segments, shaded bool) {
 		r.pdf.SetFillColor(240, 240, 240)
 		r.pdf.RectFromUpperLeftWithStyle(left, y, boxW, h, "F")
 		r.pdf.SetFillColor(0, 0, 0)
+		r.markQuoteContent(y, y+h)
 	}
 
 	r.ensureSpace(pad + lh)
@@ -653,9 +717,13 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 
 	case *ast.Blockquote:
 		if entering {
+			r.quotes = append(r.quotes, quoteSpan{})
 			r.quoteDepth++
 		} else {
+			q := r.quotes[len(r.quotes)-1]
+			r.quotes = r.quotes[:len(r.quotes)-1]
 			r.quoteDepth--
+			r.drawQuoteBar(q, r.blockLeft()+quoteBarOffset)
 		}
 		r.curX = r.blockLeft()
 
@@ -687,6 +755,7 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 		if entering {
 			r.curY += paragraphSpacing
 			r.tableAlign = n.Alignments
+			r.tableLeft = r.blockLeft()
 			r.tableColW = r.precomputeTableColumns(n)
 		} else {
 			r.tableColW = nil

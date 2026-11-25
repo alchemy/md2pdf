@@ -7,11 +7,13 @@ Uses [goldmark](https://github.com/yuin/goldmark) for Markdown parsing and [gopd
 ## Features
 
 - Headings (h1-h6)
-- Bold, italic, and bold-italic text
-- Inline code and fenced code blocks with background shading
-- Ordered and unordered lists (nested)
-- Blockquotes
+- Bold, italic, and bold-italic text (including nested emphasis)
+- Inline code and fenced code blocks with background shading; long lines wrap
+- Ordered and unordered lists (nested), honoring start numbers
+- Blockquotes (nested) with a side bar
+- Tables (GitHub-flavored) with column alignment and cell wrapping
 - Horizontal rules
+- Automatic page breaks, including inside long paragraphs, code blocks, and quotes
 - Automatic system font discovery (Noto Sans, DejaVu, Liberation)
 - Custom TTF font support
 - A4 page layout
@@ -28,11 +30,15 @@ go install github.com/alchemy/md2pdf/cmd/md2pdf@latest
 md2pdf input.md output.pdf
 ```
 
-Custom fonts:
+Custom fonts (flags may appear before or after the file names):
 
 ```
-md2pdf input.md output.pdf --regular ./fonts/Regular.ttf --bold ./fonts/Bold.ttf --italic ./fonts/Italic.ttf --mono ./fonts/Mono.ttf
+md2pdf input.md output.pdf --regular ./fonts/Regular.ttf --bold ./fonts/Bold.ttf --italic ./fonts/Italic.ttf --bold-italic ./fonts/BoldItalic.ttf --mono ./fonts/Mono.ttf
 ```
+
+Run `md2pdf -h` for the full flag list. The output file is written only after a
+successful conversion, so a failed run never leaves a broken PDF behind. Exit
+status is 0 on success, 1 on conversion or I/O errors, and 2 on usage errors.
 
 ## Library Usage
 

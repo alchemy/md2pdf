@@ -388,3 +388,65 @@ func TestBlockquoteIndented(t *testing.T) {
 		}
 	}
 }
+
+// Blockquotes get a vertical bar spanning their content, one per nesting level.
+func TestBlockquoteBar(t *testing.T) {
+	r, calls := renderForTest(t, "before\n\n> first line\n>\n> > deep\n>\n> last line\n\nafter\n")
+
+	if len(r.quoteBars) != 2 {
+		t.Fatalf("got %d bars, want 2 (outer + nested): %+v", len(r.quoteBars), r.quoteBars)
+	}
+	inner, outer := r.quoteBars[0], r.quoteBars[1] // inner quote closes first
+	first, last := findCall(t, calls, "first"), findCall(t, calls, "last")
+	if outer.y1 > first.y+eps || outer.y2 < last.y+defaultFontSize-eps {
+		t.Errorf("outer bar y=%.1f..%.1f does not span quote text y=%.1f..%.1f", outer.y1, outer.y2, first.y, last.y)
+	}
+	if after := findCall(t, calls, "after"); outer.y2 > after.y {
+		t.Errorf("outer bar ends at y=%.1f, overlapping following text at y=%.1f", outer.y2, after.y)
+	}
+	if inner.x <= outer.x {
+		t.Errorf("nested bar x=%.1f should be right of outer bar x=%.1f", inner.x, outer.x)
+	}
+	if deep := findCall(t, calls, "deep"); inner.x >= deep.x {
+		t.Errorf("nested bar x=%.1f should be left of its text x=%.1f", inner.x, deep.x)
+	}
+}
+
+// A quote crossing a page break gets a bar segment on each page it covers.
+func TestBlockquoteBarSpansPages(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 120; i++ {
+		fmt.Fprintf(&b, "> q%03d\\\n", i)
+	}
+
+	r, _ := renderForTest(t, b.String())
+
+	if r.page < 2 {
+		t.Fatalf("expected quote to span pages, got %d", r.page)
+	}
+	if len(r.quoteBars) != r.page {
+		t.Fatalf("got %d bar segments for %d pages", len(r.quoteBars), r.page)
+	}
+	for i, bar := range r.quoteBars {
+		if bar.page != i+1 {
+			t.Errorf("segment %d on page %d, want %d", i, bar.page, i+1)
+		}
+		if bar.y1 < marginTop-eps || bar.y2 > pageHeight-marginBottom+eps {
+			t.Errorf("segment %d y=%.1f..%.1f outside printable area", i, bar.y1, bar.y2)
+		}
+	}
+	if got := r.pdf.GetNumberOfPages(); got != r.page {
+		t.Errorf("drawing earlier bars changed page count: PDF has %d, renderer %d", got, r.page)
+	}
+}
+
+// Tables inside a blockquote are indented with it and still fit the page.
+func TestTableInBlockquote(t *testing.T) {
+	long := strings.Repeat("wide cell text ", 20)
+	_, calls := renderForTest(t, "> | a | b |\n> |---|---|\n> | x | "+long+"|\n")
+
+	assertInsidePage(t, calls, defaultFontSize*lineSpacing)
+	if x := findCall(t, calls, "a").x; x < marginLeft+blockquoteIndent-eps {
+		t.Errorf("table cell in quote at x=%.1f, want ≥ %.1f", x, marginLeft+blockquoteIndent)
+	}
+}

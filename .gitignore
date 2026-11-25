@@ -1,5 +1,6 @@
 # Binaries
-md2pdf
+/md2pdf
+/cmd/md2pdf/md2pdf
 *.exe
 
 # IDE / editor
