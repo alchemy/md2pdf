@@ -101,7 +101,7 @@ func TestLoadStyleErrors(t *testing.T) {
 	}{
 		{"empty", "", []string{"style is empty"}},
 		{"syntax", "{ body: ", nil},
-		{"syntax position", "{\n  body: {\n    fontSize: 11\n    lineHeight: 1.5,\n  },\n}", []string{"line 4,", "expected comma"}},
+		{"syntax position", "{\n  body: {\n    fontSize: 11\n    lineHeight: 1.5,\n  },\n}", []string{"line 4, column 5:", "expected comma"}},
 		{"type position", "{\n  body: { fontSize: 'big' } }", []string{"line 2, column 21", "cannot unmarshal"}},
 		{"unknown key", "{ body: { fontSise: 14 } }", []string{`unknown field "fontSise"`}},
 		{"unknown section", "{ heading: {} }", []string{`unknown field "heading"`}},
