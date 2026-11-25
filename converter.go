@@ -16,36 +16,6 @@ import (
 	"github.com/yuin/goldmark/text"
 )
 
-const (
-	defaultFontSize    = 12.0
-	h1FontSize         = 28.0
-	h2FontSize         = 22.0
-	h3FontSize         = 18.0
-	h4FontSize         = 16.0
-	h5FontSize         = 14.0
-	h6FontSize         = 13.0
-	codeFontSize       = 10.0
-	pageWidth          = 595.28 // A4
-	pageHeight         = 841.89 // A4
-	marginLeft         = 50.0
-	marginRight        = 50.0
-	marginTop          = 50.0
-	marginBottom       = 50.0
-	lineSpacing        = 1.4
-	paragraphSpacing   = 8.0
-	headingSpaceBefore = 14.0
-	headingSpaceAfter  = 6.0
-	listIndent         = 20.0
-	blockquoteIndent   = 20.0
-	quoteBarOffset     = 4.0 // bar x relative to the quote's outer edge
-	quoteBarWidth      = 2.0
-	codeBlockPadding   = 8.0
-	codeTabWidth       = 4
-	hrHeight           = 1.0
-	tableCellPadding   = 5.0
-	tableBorderWidth   = 0.5
-)
-
 // Option configures the converter.
 type Option func(*Converter)
 
@@ -74,8 +44,18 @@ func WithBoldItalicFont(path string) Option {
 	return func(c *Converter) { c.boldItalicFontPath = path }
 }
 
+// WithStyle sets the layout and decoration style. The style is copied, so
+// later changes to s do not affect the converter. Default: DefaultStyle().
+func WithStyle(s *Style) Option {
+	return func(c *Converter) {
+		cp := *s
+		c.style = &cp
+	}
+}
+
 // Converter converts Markdown to PDF.
 type Converter struct {
+	style              *Style
 	regularFontPath    string
 	boldFontPath       string
 	monoFontPath       string
@@ -88,6 +68,9 @@ func New(opts ...Option) *Converter {
 	c := &Converter{}
 	for _, o := range opts {
 		o(c)
+	}
+	if c.style == nil {
+		c.style = DefaultStyle()
 	}
 	return c
 }
@@ -125,6 +108,7 @@ type drawCall struct {
 }
 
 type renderer struct {
+	st         *Style
 	pdf        *gopdf.GoPdf
 	source     []byte
 	curX, curY float64
@@ -193,27 +177,31 @@ func (r *renderer) textWidth(text string) float64 {
 }
 
 func (r *renderer) lineHeight() float64 {
-	return r.fontSize * lineSpacing
+	return r.fontSize * r.st.Body.LineHeight
 }
+
+func (r *renderer) setFillColor(c Color) { r.pdf.SetFillColor(c.R, c.G, c.B) }
+
+func (r *renderer) setStrokeColor(c Color) { r.pdf.SetStrokeColor(c.R, c.G, c.B) }
 
 // ensureSpace starts a new page if height does not fit above the bottom margin.
 func (r *renderer) ensureSpace(height float64) {
-	if r.curY+height > pageHeight-marginBottom {
+	if r.curY+height > r.st.Page.Height-r.st.Page.Margins.Bottom {
 		r.pdf.AddPage()
 		r.page++
-		r.curY = marginTop
+		r.curY = r.st.Page.Margins.Top
 	}
 }
 
 // blockLeft is the left edge of the current block, indented by any
 // enclosing blockquotes.
 func (r *renderer) blockLeft() float64 {
-	return marginLeft + blockquoteIndent*float64(r.quoteDepth)
+	return r.st.Page.Margins.Left + r.st.Blockquote.Indent*float64(r.quoteDepth)
 }
 
 // lineStartX is the x position where a continuation line of body text begins.
 func (r *renderer) lineStartX() float64 {
-	return r.blockLeft() + listIndent*float64(len(r.lists))
+	return r.blockLeft() + r.st.List.Indent*float64(len(r.lists))
 }
 
 // emphasize combines the current style with bold (level 2) or italic.
@@ -277,10 +265,10 @@ func (r *renderer) drawQuoteBar(q quoteSpan, x float64) {
 	if !q.started {
 		return // empty quote
 	}
-	r.pdf.SetLineWidth(quoteBarWidth)
-	r.pdf.SetStrokeColor(200, 200, 200)
+	r.pdf.SetLineWidth(r.st.Blockquote.BarWidth)
+	r.setStrokeColor(r.st.Blockquote.BarColor)
 	for p := q.startPage; p <= q.endPage; p++ {
-		y1, y2 := marginTop, pageHeight-marginBottom
+		y1, y2 := r.st.Page.Margins.Top, r.st.Page.Height-r.st.Page.Margins.Bottom
 		if p == q.startPage {
 			y1 = q.startY
 		}
@@ -314,7 +302,7 @@ func (r *renderer) fitPrefix(s string, avail float64) int {
 // writeWrappedText flows text from the current position, wrapping at word
 // boundaries and breaking words that are wider than a full line.
 func (r *renderer) writeWrappedText(text string) {
-	right := pageWidth - marginRight
+	right := r.st.Page.Width - r.st.Page.Margins.Right
 	for _, word := range splitWords(text) {
 		fitW := r.textWidth(strings.TrimRight(word, " \t"))
 		if r.curX+fitW > right && r.curX > r.lineStartX()+1 {
@@ -433,7 +421,7 @@ func (r *renderer) precomputeTableColumns(table *east.Table) []float64 {
 
 	// Save/restore font state so measurement doesn't disturb rendering.
 	prevStyle, prevSize := r.fontStyle, r.fontSize
-	r.setFont("regular", defaultFontSize)
+	r.setFont("regular", r.st.Body.FontSize)
 
 	for row := table.FirstChild(); row != nil; row = row.NextSibling() {
 		col := 0
@@ -442,12 +430,12 @@ func (r *renderer) precomputeTableColumns(table *east.Table) []float64 {
 				break
 			}
 			txt := r.collectCellText(cell)
-			w := r.textWidth(txt) + tableCellPadding*2
+			w := r.textWidth(txt) + r.st.Table.CellPadding*2
 			if w > maxW[col] {
 				maxW[col] = w
 			}
 			for _, word := range strings.Fields(txt) {
-				if ww := r.textWidth(word) + tableCellPadding*2; ww > minW[col] {
+				if ww := r.textWidth(word) + r.st.Table.CellPadding*2; ww > minW[col] {
 					minW[col] = ww
 				}
 			}
@@ -456,7 +444,7 @@ func (r *renderer) precomputeTableColumns(table *east.Table) []float64 {
 	}
 	r.setFont(prevStyle, prevSize)
 
-	available := pageWidth - r.blockLeft() - marginRight
+	available := r.st.Page.Width - r.blockLeft() - r.st.Page.Margins.Right
 	total, minTotal := 0.0, 0.0
 	for i := range maxW {
 		total += maxW[i]
@@ -488,31 +476,31 @@ func (r *renderer) precomputeTableColumns(table *east.Table) []float64 {
 // renderTableRow draws a header or body row. Cell text wraps within its
 // column, and the row grows tall enough for the cell with the most lines.
 func (r *renderer) renderTableRow(row ast.Node, header bool) {
-	style := "regular"
+	style := string(FontRegular)
 	if header {
-		style = "bold"
+		style = string(r.st.Table.HeaderFont)
 	}
-	r.setFont(style, defaultFontSize)
+	r.setFont(style, r.st.Body.FontSize)
 	lh := r.lineHeight()
 
 	cells := make([][]string, len(r.tableColW))
 	maxLines := 1
 	col := 0
 	for cell := row.FirstChild(); cell != nil && col < len(r.tableColW); cell = cell.NextSibling() {
-		cells[col] = r.wrapLines(r.collectCellText(cell), r.tableColW[col]-tableCellPadding*2)
+		cells[col] = r.wrapLines(r.collectCellText(cell), r.tableColW[col]-r.st.Table.CellPadding*2)
 		if len(cells[col]) > maxLines {
 			maxLines = len(cells[col])
 		}
 		col++
 	}
 
-	rowH := float64(maxLines)*lh + tableCellPadding*2
+	rowH := float64(maxLines)*lh + r.st.Table.CellPadding*2
 	r.ensureSpace(rowH)
 	rowY := r.curY
 
 	if header {
-		r.pdf.SetFillColor(230, 230, 230)
-		r.pdf.RectFromUpperLeftWithStyle(r.tableLeft, rowY, pageWidth-r.tableLeft-marginRight, rowH, "F")
+		r.setFillColor(r.st.Table.HeaderBackground)
+		r.pdf.RectFromUpperLeftWithStyle(r.tableLeft, rowY, r.st.Page.Width-r.tableLeft-r.st.Page.Margins.Right, rowH, "F")
 		r.pdf.SetFillColor(0, 0, 0)
 	}
 
@@ -530,17 +518,17 @@ func (r *renderer) renderTableRow(row ast.Node, header bool) {
 			case east.AlignCenter:
 				textX = x + (colW-tw)/2
 			case east.AlignRight:
-				textX = x + colW - tableCellPadding - tw
+				textX = x + colW - r.st.Table.CellPadding - tw
 			default:
-				textX = x + tableCellPadding
+				textX = x + r.st.Table.CellPadding
 			}
-			r.drawText(textX, rowY+tableCellPadding+float64(i)*lh, ln)
+			r.drawText(textX, rowY+r.st.Table.CellPadding+float64(i)*lh, ln)
 		}
 		x += colW
 	}
 
-	r.pdf.SetLineWidth(tableBorderWidth)
-	r.pdf.SetStrokeColor(180, 180, 180)
+	r.pdf.SetLineWidth(r.st.Table.BorderWidth)
+	r.setStrokeColor(r.st.Table.BorderColor)
 	x = r.tableLeft
 	for _, colW := range r.tableColW {
 		r.pdf.RectFromUpperLeftWithStyle(x, rowY, colW, rowH, "D")
@@ -551,27 +539,27 @@ func (r *renderer) renderTableRow(row ast.Node, header bool) {
 	r.markQuoteContent(rowY, rowY+rowH)
 	r.curY += rowH
 	r.curX = r.blockLeft()
-	r.setFont("regular", defaultFontSize)
+	r.setFont("regular", r.st.Body.FontSize)
 }
 
 // renderCode draws a code block line by line, wrapping lines wider than the
 // page. When shaded, the background is drawn per line so it follows the block
 // across page breaks.
 func (r *renderer) renderCode(lines *text.Segments, shaded bool) {
-	r.setFont("mono", codeFontSize)
+	r.setFont("mono", r.st.Code.FontSize)
 	left := r.blockLeft()
-	boxW := pageWidth - left - marginRight
-	textW := boxW - codeBlockPadding*2
+	boxW := r.st.Page.Width - left - r.st.Page.Margins.Right
+	textW := boxW - r.st.Code.Block.Padding*2
 	lh := r.lineHeight()
 	pad := 0.0
 	if shaded {
-		pad = codeBlockPadding
+		pad = r.st.Code.Block.Padding
 	}
 	shade := func(y, h float64) {
 		if !shaded || h <= 0 {
 			return
 		}
-		r.pdf.SetFillColor(240, 240, 240)
+		r.setFillColor(r.st.Code.Block.Background)
 		r.pdf.RectFromUpperLeftWithStyle(left, y, boxW, h, "F")
 		r.pdf.SetFillColor(0, 0, 0)
 		r.markQuoteContent(y, y+h)
@@ -583,11 +571,11 @@ func (r *renderer) renderCode(lines *text.Segments, shaded bool) {
 	for i := 0; i < lines.Len(); i++ {
 		seg := lines.At(i)
 		line := strings.TrimRight(string(seg.Value(r.source)), "\r\n")
-		line = strings.ReplaceAll(line, "\t", strings.Repeat(" ", codeTabWidth))
+		line = strings.ReplaceAll(line, "\t", strings.Repeat(" ", r.st.Code.TabWidth))
 		for _, visual := range r.wrapLines(line, textW) {
 			r.ensureSpace(lh)
 			shade(r.curY, lh)
-			r.drawText(left+codeBlockPadding, r.curY, visual)
+			r.drawText(left+r.st.Code.Block.Padding, r.curY, visual)
 			r.curY += lh
 		}
 	}
@@ -595,8 +583,8 @@ func (r *renderer) renderCode(lines *text.Segments, shaded bool) {
 	shade(r.curY, pad)
 	r.curY += pad
 
-	r.curX = marginLeft
-	r.setFont("regular", defaultFontSize)
+	r.curX = r.st.Page.Margins.Left
+	r.setFont("regular", r.st.Body.FontSize)
 }
 
 func (r *renderer) renderNode(node ast.Node, entering bool) {
@@ -606,15 +594,15 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 
 	case *ast.Heading:
 		if entering {
-			r.curY += headingSpaceBefore
+			r.curY += r.st.Headings.SpaceBefore
 			r.curX = r.blockLeft()
-			size := headingSize(n.Level)
-			r.setFont("bold", size)
-			r.ensureSpace(size * lineSpacing)
+			size := r.headingSize(n.Level)
+			r.setFont(string(r.st.Headings.Font), size)
+			r.ensureSpace(size * r.st.Body.LineHeight)
 		} else {
-			r.curY += r.lineHeight() + headingSpaceAfter
-			r.curX = marginLeft
-			r.setFont("regular", defaultFontSize)
+			r.curY += r.lineHeight() + r.st.Headings.SpaceAfter
+			r.curX = r.st.Page.Margins.Left
+			r.setFont("regular", r.st.Body.FontSize)
 		}
 
 	case *ast.Paragraph:
@@ -622,8 +610,8 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 			r.curX = r.lineStartX()
 			r.ensureSpace(r.lineHeight())
 		} else {
-			r.curY += r.lineHeight() + paragraphSpacing
-			r.curX = marginLeft
+			r.curY += r.lineHeight() + r.st.Body.ParagraphSpacing
+			r.curX = r.st.Page.Margins.Left
 		}
 
 	case *ast.TextBlock:
@@ -631,7 +619,7 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 			r.curX = r.lineStartX()
 		} else {
 			r.curY += r.lineHeight()
-			r.curX = marginLeft
+			r.curX = r.st.Page.Margins.Left
 		}
 
 	case *ast.Text:
@@ -658,7 +646,7 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 		if entering {
 			prevStyle := r.fontStyle
 			prevSize := r.fontSize
-			r.setFont("mono", codeFontSize)
+			r.setFont("mono", r.st.Code.FontSize)
 			var buf bytes.Buffer
 			for child := n.FirstChild(); child != nil; child = child.NextSibling() {
 				if t, ok := child.(*ast.Text); ok {
@@ -704,12 +692,12 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 	case *ast.ListItem:
 		if entering {
 			ls := &r.lists[len(r.lists)-1]
-			bullet := "• "
+			bullet := r.st.List.Bullet + " "
 			if ls.ordered {
 				bullet = strconv.Itoa(ls.next) + string(ls.marker) + " "
 				ls.next++
 			}
-			indent := r.blockLeft() + listIndent*float64(len(r.lists)-1)
+			indent := r.blockLeft() + r.st.List.Indent*float64(len(r.lists)-1)
 			r.ensureSpace(r.lineHeight())
 			r.drawText(indent, r.curY, bullet)
 			r.curX = indent + r.textWidth(bullet)
@@ -723,15 +711,15 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 			q := r.quotes[len(r.quotes)-1]
 			r.quotes = r.quotes[:len(r.quotes)-1]
 			r.quoteDepth--
-			r.drawQuoteBar(q, r.blockLeft()+quoteBarOffset)
+			r.drawQuoteBar(q, r.blockLeft()+r.st.Blockquote.BarOffset)
 		}
 		r.curX = r.blockLeft()
 
 	case *ast.FencedCodeBlock:
 		if entering {
-			r.curY += paragraphSpacing
+			r.curY += r.st.Body.ParagraphSpacing
 			r.renderCode(n.Lines(), true)
-			r.curY += paragraphSpacing
+			r.curY += r.st.Body.ParagraphSpacing
 		}
 
 	case *ast.CodeBlock:
@@ -741,27 +729,27 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 
 	case *ast.ThematicBreak:
 		if entering {
-			r.curY += paragraphSpacing
-			r.ensureSpace(hrHeight + paragraphSpacing*2)
-			r.pdf.SetLineWidth(hrHeight)
-			r.pdf.SetStrokeColor(180, 180, 180)
-			r.pdf.Line(marginLeft, r.curY, pageWidth-marginRight, r.curY)
+			r.curY += r.st.Body.ParagraphSpacing
+			r.ensureSpace(r.st.Rule.Thickness + r.st.Body.ParagraphSpacing*2)
+			r.pdf.SetLineWidth(r.st.Rule.Thickness)
+			r.setStrokeColor(r.st.Rule.Color)
+			r.pdf.Line(r.st.Page.Margins.Left, r.curY, r.st.Page.Width-r.st.Page.Margins.Right, r.curY)
 			r.pdf.SetStrokeColor(0, 0, 0)
-			r.curY += paragraphSpacing
-			r.curX = marginLeft
+			r.curY += r.st.Body.ParagraphSpacing
+			r.curX = r.st.Page.Margins.Left
 		}
 
 	case *east.Table:
 		if entering {
-			r.curY += paragraphSpacing
+			r.curY += r.st.Body.ParagraphSpacing
 			r.tableAlign = n.Alignments
 			r.tableLeft = r.blockLeft()
 			r.tableColW = r.precomputeTableColumns(n)
 		} else {
 			r.tableColW = nil
 			r.tableAlign = nil
-			r.curY += paragraphSpacing
-			r.curX = marginLeft
+			r.curY += r.st.Body.ParagraphSpacing
+			r.curX = r.st.Page.Margins.Left
 		}
 
 	case *east.TableHeader:
@@ -782,20 +770,21 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 	}
 }
 
-func headingSize(level int) float64 {
+func (r *renderer) headingSize(level int) float64 {
+	h := r.st.Headings.Sizes
 	switch level {
 	case 1:
-		return h1FontSize
+		return h.H1
 	case 2:
-		return h2FontSize
+		return h.H2
 	case 3:
-		return h3FontSize
+		return h.H3
 	case 4:
-		return h4FontSize
+		return h.H4
 	case 5:
-		return h5FontSize
+		return h.H5
 	default:
-		return h6FontSize
+		return h.H6
 	}
 }
 
@@ -815,8 +804,16 @@ func (c *Converter) Convert(src io.Reader, w io.Writer) error {
 // render lays out the Markdown document into a PDF held by the returned
 // renderer. onDraw, if non-nil, is called for every piece of text placed.
 func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, error) {
+	st := c.style
+	if err := st.Validate(); err != nil {
+		return nil, fmt.Errorf("md2pdf: %w", err)
+	}
+
 	pdf := &gopdf.GoPdf{}
-	pdf.Start(gopdf.Config{PageSize: *gopdf.PageSizeA4})
+	pdf.Start(gopdf.Config{
+		Unit:     gopdf.UnitPT,
+		PageSize: gopdf.Rect{W: st.Page.Width, H: st.Page.Height},
+	})
 	pdf.AddPage()
 
 	if err := c.loadFonts(pdf); err != nil {
@@ -824,12 +821,13 @@ func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, er
 	}
 
 	r := &renderer{
+		st:            st,
 		pdf:           pdf,
 		source:        mdBytes,
-		curX:          marginLeft,
-		curY:          marginTop,
-		fontSize:      defaultFontSize,
-		fontStyle:     "regular",
+		curX:          st.Page.Margins.Left,
+		curY:          st.Page.Margins.Top,
+		fontSize:      st.Body.FontSize,
+		fontStyle:     string(FontRegular),
 		page:          1,
 		hasBold:       c.boldFontPath != "",
 		hasItalic:     c.italicFontPath != "",
@@ -838,7 +836,7 @@ func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, er
 		onDraw:        onDraw,
 	}
 
-	r.setFont("regular", defaultFontSize)
+	r.setFont("regular", r.st.Body.FontSize)
 
 	md := goldmark.New(goldmark.WithExtensions(extension.Table))
 	doc := md.Parser().Parse(text.NewReader(mdBytes))

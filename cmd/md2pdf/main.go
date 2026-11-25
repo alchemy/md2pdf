@@ -6,23 +6,28 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/alchemy/md2pdf"
 )
 
 const usage = `usage: md2pdf <input.md> <output.pdf> [flags]
+       md2pdf --export-style <name> > mystyle.json5
+       md2pdf --list-styles
 
 Flags may appear before or after the file names.
 `
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 // run executes the CLI and returns the process exit code: 0 on success,
 // 1 on conversion or I/O errors, 2 on usage errors.
-func run(args []string, stderr io.Writer) int {
+func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("md2pdf", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
@@ -34,6 +39,9 @@ func run(args []string, stderr io.Writer) int {
 	italic := fs.String("italic", "", "italic TTF `font`")
 	boldItalic := fs.String("bold-italic", "", "bold-italic TTF `font`")
 	mono := fs.String("mono", "", "monospace TTF `font` for code")
+	styleArg := fs.String("style", "", "JSON5 style `file` or builtin style name (default: "+md2pdf.DefaultStyleName+")")
+	exportStyle := fs.String("export-style", "", "print the builtin style `name` as JSON5, to customize")
+	listStyles := fs.Bool("list-styles", false, "list builtin style names")
 
 	// The flag package stops at the first positional argument, so parse in a
 	// loop to accept flags on either side of the file names.
@@ -51,6 +59,29 @@ func run(args []string, stderr io.Writer) int {
 		files = append(files, fs.Arg(0))
 		args = fs.Args()[1:]
 	}
+	if *listStyles || *exportStyle != "" {
+		if len(files) > 0 {
+			fmt.Fprintln(stderr, "md2pdf: --list-styles and --export-style take no file arguments")
+			return 2
+		}
+		if *listStyles {
+			for _, name := range md2pdf.BuiltinStyles() {
+				fmt.Fprintln(stdout, name)
+			}
+			return 0
+		}
+		src, err := md2pdf.BuiltinStyleSource(*exportStyle)
+		if err != nil {
+			fmt.Fprintf(stderr, "md2pdf: %v\n", err)
+			return 2
+		}
+		if _, err := stdout.Write(src); err != nil {
+			fmt.Fprintf(stderr, "md2pdf: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
 	if len(files) != 2 {
 		fmt.Fprintf(stderr, "md2pdf: expected 2 file arguments, got %d\n", len(files))
 		fs.Usage()
@@ -74,6 +105,15 @@ func run(args []string, stderr io.Writer) int {
 		}
 	}
 
+	if *styleArg != "" {
+		style, err := loadStyle(*styleArg)
+		if err != nil {
+			fmt.Fprintf(stderr, "md2pdf: %v\n", err)
+			return 1
+		}
+		opts = append(opts, md2pdf.WithStyle(style))
+	}
+
 	in, err := os.Open(inputPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "md2pdf: %v\n", err)
@@ -93,4 +133,25 @@ func run(args []string, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// loadStyle loads a style from a file, or else a builtin style by name.
+func loadStyle(arg string) (*md2pdf.Style, error) {
+	f, err := os.Open(arg)
+	if err == nil {
+		defer f.Close()
+		style, err := md2pdf.LoadStyle(f)
+		if err != nil {
+			return nil, fmt.Errorf("style %s: %w", arg, err)
+		}
+		return style, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if slices.Contains(md2pdf.BuiltinStyles(), arg) {
+		return md2pdf.BuiltinStyle(arg)
+	}
+	return nil, fmt.Errorf("style %q: no such file or builtin style (builtin: %s)",
+		arg, strings.Join(md2pdf.BuiltinStyles(), ", "))
 }

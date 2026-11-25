@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/alchemy/md2pdf"
 )
 
 const testFont = "../../testdata/fonts/LiberationSans-Regular.ttf"
@@ -26,7 +29,7 @@ func TestRunConverts(t *testing.T) {
 
 	// Flags both before and after the positional arguments.
 	var stderr bytes.Buffer
-	code := run([]string{"--regular", testFont, input, output, "--mono", testFont}, &stderr)
+	code := run([]string{"--regular", testFont, input, output, "--mono", testFont}, io.Discard, &stderr)
 	if code != 0 {
 		t.Fatalf("exit %d, stderr: %s", code, stderr.String())
 	}
@@ -57,7 +60,7 @@ func TestRunUsageErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var stderr bytes.Buffer
-			if code := run(tt.args, &stderr); code != 2 {
+			if code := run(tt.args, io.Discard, &stderr); code != 2 {
 				t.Errorf("exit %d, want 2", code)
 			}
 			if !strings.Contains(stderr.String(), tt.wantErr) {
@@ -76,7 +79,7 @@ func TestRunConversionFailureLeavesNoOutput(t *testing.T) {
 	output := filepath.Join(dir, "out.pdf")
 
 	var stderr bytes.Buffer
-	code := run([]string{input, output, "--regular", filepath.Join(dir, "missing.ttf")}, &stderr)
+	code := run([]string{input, output, "--regular", filepath.Join(dir, "missing.ttf")}, io.Discard, &stderr)
 	if code != 1 {
 		t.Errorf("exit %d, want 1", code)
 	}
@@ -91,8 +94,88 @@ func TestRunConversionFailureLeavesNoOutput(t *testing.T) {
 func TestRunMissingInput(t *testing.T) {
 	dir := t.TempDir()
 	var stderr bytes.Buffer
-	code := run([]string{filepath.Join(dir, "nope.md"), filepath.Join(dir, "out.pdf")}, &stderr)
+	code := run([]string{filepath.Join(dir, "nope.md"), filepath.Join(dir, "out.pdf")}, io.Discard, &stderr)
 	if code != 1 {
 		t.Errorf("exit %d, want 1", code)
+	}
+}
+
+func TestRunListStyles(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--list-styles"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "default\n") {
+		t.Errorf("stdout = %q, want it to list default", stdout.String())
+	}
+}
+
+// Exporting a builtin style, editing it, and passing it back must work.
+func TestRunExportAndUseStyle(t *testing.T) {
+	var exported, stderr bytes.Buffer
+	if code := run([]string{"--export-style", "default"}, &exported, &stderr); code != 0 {
+		t.Fatalf("export exit %d: %s", code, stderr.String())
+	}
+	want, _ := md2pdf.BuiltinStyleSource("default")
+	if !bytes.Equal(exported.Bytes(), want) {
+		t.Fatal("exported style differs from the builtin source")
+	}
+
+	dir, input := writeInput(t)
+	stylePath := filepath.Join(dir, "mine.json5")
+	edited := bytes.Replace(exported.Bytes(), []byte("fontSize: 12"), []byte("fontSize: 14"), 1)
+	if err := os.WriteFile(stylePath, edited, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(dir, "out.pdf")
+	if code := run([]string{input, output, "--regular", testFont, "--style", stylePath}, io.Discard, &stderr); code != 0 {
+		t.Fatalf("convert exit %d: %s", code, stderr.String())
+	}
+	if _, err := os.Stat(output); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunStyleByBuiltinName(t *testing.T) {
+	dir, input := writeInput(t)
+	var stderr bytes.Buffer
+	code := run([]string{input, filepath.Join(dir, "out.pdf"), "--regular", testFont, "--style", "default"}, io.Discard, &stderr)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+}
+
+func TestRunStyleErrors(t *testing.T) {
+	dir, input := writeInput(t)
+	output := filepath.Join(dir, "out.pdf")
+	bad := filepath.Join(dir, "bad.json5")
+	if err := os.WriteFile(bad, []byte("{ body: { fontSize: -3 } }"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name     string
+		args     []string
+		wantCode int
+		wantErr  string
+	}{
+		{"missing style", []string{input, output, "--style", "nosuch"}, 1, `no such file or builtin style (builtin: default)`},
+		{"invalid style file", []string{input, output, "--style", bad}, 1, "body.fontSize"},
+		{"unknown export", []string{"--export-style", "nosuch"}, 2, `unknown builtin style "nosuch"`},
+		{"export with files", []string{"--export-style", "default", input}, 2, "take no file arguments"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			if code := run(tt.args, io.Discard, &stderr); code != tt.wantCode {
+				t.Errorf("exit %d, want %d", code, tt.wantCode)
+			}
+			if !strings.Contains(stderr.String(), tt.wantErr) {
+				t.Errorf("stderr %q does not contain %q", stderr.String(), tt.wantErr)
+			}
+			if _, err := os.Stat(output); err == nil {
+				t.Errorf("output written despite style error")
+			}
+		})
 	}
 }

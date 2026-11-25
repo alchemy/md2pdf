@@ -1,0 +1,69 @@
+// md2pdf default style.
+//
+// Export it to start your own:   md2pdf --export-style default > mystyle.json5
+// Then render with:              md2pdf in.md out.pdf --style mystyle.json5
+//
+// A custom style only needs the settings it changes: anything left out keeps
+// the value from this file. Unknown keys are reported as errors.
+//
+// Units: all sizes and distances are in points (1pt = 1/72 inch, 1mm ≈ 2.835pt).
+// Colors: "#rrggbb" or "#rgb".
+// Fonts: "regular", "bold", "italic", "bold-italic" or "mono". These pick one
+//        of the font files given with --regular, --bold, ... (or discovered
+//        from the system).
+{
+  page: {
+    // Common sizes (portrait; swap for landscape):
+    //   A4 595.28 x 841.89 · A5 419.53 x 595.28 · Letter 612 x 792 · Legal 612 x 1008
+    width: 595.28,
+    height: 841.89,
+    margins: { top: 50, right: 50, bottom: 50, left: 50 },
+  },
+
+  body: {
+    fontSize: 12,
+    lineHeight: 1.4,       // multiple of the font size, used for all text
+    paragraphSpacing: 8,   // space after paragraphs, around code blocks, tables and rules
+  },
+
+  headings: {
+    font: "bold",
+    spaceBefore: 14,
+    spaceAfter: 6,
+    sizes: { h1: 28, h2: 22, h3: 18, h4: 16, h5: 14, h6: 13 },
+  },
+
+  code: {
+    fontSize: 10,          // inline code and code blocks
+    tabWidth: 4,           // spaces per tab in code blocks
+    block: {
+      background: "#f0f0f0", // fenced blocks only; indented blocks are unshaded
+      padding: 8,
+    },
+  },
+
+  list: {
+    indent: 20,            // per nesting level
+    bullet: "•",           // unordered list marker
+  },
+
+  blockquote: {
+    indent: 20,            // per nesting level
+    barColor: "#c8c8c8",
+    barWidth: 2,
+    barOffset: 4,          // distance from the quote's outer edge to the bar
+  },
+
+  table: {
+    cellPadding: 5,
+    headerFont: "bold",
+    headerBackground: "#e6e6e6",
+    borderColor: "#b4b4b4",
+    borderWidth: 0.5,
+  },
+
+  rule: {                  // horizontal rule (---)
+    color: "#b4b4b4",
+    thickness: 1,
+  },
+}

@@ -3,6 +3,7 @@ module github.com/alchemy/md2pdf
 go 1.26.1
 
 require (
+	github.com/alchemy/json5 v0.2.0
 	github.com/signintech/gopdf v0.36.0
 	github.com/yuin/goldmark v1.8.2
 )

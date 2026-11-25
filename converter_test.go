@@ -13,6 +13,22 @@ const testFont = "testdata/fonts/LiberationSans-Regular.ttf"
 
 const eps = 0.5 // tolerance in points for float layout comparisons
 
+// Layout values of the default style, used by tests that render with it.
+var (
+	ds               = DefaultStyle()
+	pageWidth        = ds.Page.Width
+	pageHeight       = ds.Page.Height
+	marginTop        = ds.Page.Margins.Top
+	marginRight      = ds.Page.Margins.Right
+	marginBottom     = ds.Page.Margins.Bottom
+	marginLeft       = ds.Page.Margins.Left
+	defaultFontSize  = ds.Body.FontSize
+	lineSpacing      = ds.Body.LineHeight
+	codeFontSize     = ds.Code.FontSize
+	listIndent       = ds.List.Indent
+	blockquoteIndent = ds.Blockquote.Indent
+)
+
 func renderForTest(t *testing.T, md string) (*renderer, []drawCall) {
 	t.Helper()
 	var calls []drawCall
