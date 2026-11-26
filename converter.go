@@ -3,6 +3,7 @@ package md2pdf
 import (
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -13,6 +14,7 @@ import (
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	east "github.com/yuin/goldmark/extension/ast"
+	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
 )
 
@@ -56,6 +58,19 @@ func WithSystemFonts() Option {
 	return func(c *Converter) { c.systemFonts = true }
 }
 
+// WithBaseDir sets the directory that relative image paths are resolved
+// against, normally the directory of the Markdown file (default: the
+// current directory).
+func WithBaseDir(dir string) Option {
+	return func(c *Converter) { c.baseDir = dir }
+}
+
+// WithWarnings registers a function that receives non-fatal problems, such
+// as images that cannot be loaded or links to unknown anchors.
+func WithWarnings(f func(string)) Option {
+	return func(c *Converter) { c.warn = f }
+}
+
 // WithStyle sets the layout and decoration style. The style is copied, so
 // later changes to s do not affect the converter. Default: DefaultStyle().
 func WithStyle(s *Style) Option {
@@ -75,6 +90,8 @@ type Converter struct {
 	boldItalicFontPath string
 	fallbackFontPath   string
 	systemFonts        bool
+	baseDir            string
+	warn               func(string)
 }
 
 // New creates a new Converter with the given options.
@@ -121,6 +138,8 @@ type drawCall struct {
 	size  float64 // font size
 	width float64 // rendered width, excluding trailing whitespace
 	style string  // logical font style in effect
+	link  string  // link target, if the text is a link
+	note  bool    // drawn in the footnote area at the page bottom
 	text  string
 }
 
@@ -158,7 +177,40 @@ type renderer struct {
 	tableHeadH    float64 // height of the header row
 	tableFreshTop float64 // y below a header drawn at the top of the current page
 
+	// Links and anchors
+	link        string          // target of the link being drawn: URL or "#anchor"
+	pendingLink *linkArea       // clickable area still growing along the line
+	raise       float64         // baseline shift for superscripts (footnote references)
+	anchorNames map[string]bool // anchors that exist in the document
+	anchorSet   map[string]bool // anchors already placed
+
+	// Footnotes
+	footnoteDefs map[int]*east.Footnote
+	fnSeen       map[int]bool // footnotes already placed or deferred
+	fnPage       []footnote   // footnotes at the bottom of the current page
+	fnDeferred   []footnote   // footnotes that did not fit; go on the next page
+	fnReserve    float64      // height reserved at the page bottom for fnPage
+	inFootnotes  bool
+	pageBottoms  map[int]float64 // content bottom of finished pages
+
+	// Images
+	baseDir string
+	images  map[string]*loadedImage
+
+	warn   func(string)
+	warned map[string]bool
+
 	onDraw func(drawCall) // test hook; nil in production
+}
+
+// warnf reports a non-fatal problem once.
+func (r *renderer) warnf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if r.warn == nil || r.warned[msg] {
+		return
+	}
+	r.warned[msg] = true
+	r.warn(msg)
 }
 
 // slotFor returns the loaded font used for style, applying fallbacks when
@@ -283,15 +335,25 @@ func (r *renderer) setFillColor(c Color) { r.pdf.SetFillColor(c.R, c.G, c.B) }
 
 func (r *renderer) setStrokeColor(c Color) { r.pdf.SetStrokeColor(c.R, c.G, c.B) }
 
-// pageBottom is the lowest y content may reach.
+// pageBottom is the lowest y content may reach: the bottom margin, raised
+// by the footnotes placed on this page.
 func (r *renderer) pageBottom() float64 {
-	return r.st.Page.Height - r.st.Page.Margins.Bottom
+	return r.st.Page.Height - r.st.Page.Margins.Bottom - r.fnReserve
 }
 
+// newPage draws the current page's footnotes and starts a new page, carrying
+// over footnotes that did not fit.
 func (r *renderer) newPage() {
+	r.flushFootnotes()
+	r.flushLink() // links belong to the page they are on
 	r.pdf.AddPage()
 	r.page++
 	r.curY = r.st.Page.Margins.Top
+	deferred := r.fnDeferred
+	r.fnDeferred = nil
+	for _, fn := range deferred {
+		r.reserveFootnote(fn)
+	}
 }
 
 // ensureSpace starts a new page if height does not fit above the bottom margin.
@@ -348,7 +410,7 @@ func (r *renderer) drawText(x, y float64, s string) {
 			slot = "fallback"
 			_ = r.pdf.SetFont(slot, "", r.fontSize)
 		}
-		top := baseline - r.ascent[slot]*r.fontSize
+		top := baseline - r.ascent[slot]*r.fontSize - r.raise
 		w, _ := r.pdf.MeasureTextWidth(seg.text)
 		if r.onDraw != nil {
 			tw, _ := r.pdf.MeasureTextWidth(strings.TrimRight(seg.text, " \t"))
@@ -361,18 +423,100 @@ func (r *renderer) drawText(x, y float64, s string) {
 				size:  r.fontSize,
 				width: tw,
 				style: r.fontStyle,
+				link:  r.link,
+				note:  r.inFootnotes,
 				text:  seg.text,
 			})
 		}
 		r.pdf.SetX(x)
 		r.pdf.SetY(top)
+		if r.link != "" {
+			c := r.st.Link.Color
+			r.pdf.SetTextColor(c.R, c.G, c.B)
+		}
 		_ = r.pdf.Cell(nil, seg.text)
+		if r.link != "" {
+			r.pdf.SetTextColor(0, 0, 0)
+			tw, _ := r.pdf.MeasureTextWidth(strings.TrimRight(seg.text, " \t"))
+			r.addLink(x, y, w, r.baseSize*r.st.Body.LineHeight)
+			if r.st.Link.Underline && tw > 0 {
+				uy := baseline - r.raise + r.fontSize*0.12
+				r.pdf.SetLineWidth(r.fontSize * 0.06)
+				r.setStrokeColor(r.st.Link.Color)
+				r.pdf.Line(x, uy, x+tw, uy)
+				r.pdf.SetStrokeColor(0, 0, 0)
+			}
+		}
 		x += w
 		if seg.fallback {
 			_ = r.pdf.SetFont(r.fontSlot, "", r.fontSize)
 		}
 	}
-	r.markQuoteContent(y, y+r.baseSize*1.2)
+	if !r.inFootnotes {
+		r.markQuoteContent(y, y+r.baseSize*1.2)
+	}
+}
+
+// linkArea is a clickable rectangle waiting to be added to the page.
+type linkArea struct {
+	target     string
+	x, y, w, h float64
+}
+
+// addLink makes the rectangle at (x, y) clickable, pointing at r.link.
+// Adjacent rectangles of the same link on the same line (text is drawn word
+// by word) are merged into one.
+func (r *renderer) addLink(x, y, w, h float64) {
+	if w <= 0 || r.link == "" {
+		return
+	}
+	if p := r.pendingLink; p != nil && p.target == r.link && p.y == y && p.h == h && math.Abs(p.x+p.w-x) < 0.5 {
+		p.w = x + w - p.x
+		return
+	}
+	r.flushLink()
+	r.pendingLink = &linkArea{target: r.link, x: x, y: y, w: w, h: h}
+}
+
+// flushLink adds the pending link rectangle to the current page. Internal
+// links ("#name") are only added for anchors that exist, since a dangling
+// one would produce an invalid PDF.
+func (r *renderer) flushLink() {
+	p := r.pendingLink
+	if p == nil {
+		return
+	}
+	r.pendingLink = nil
+	if name, ok := strings.CutPrefix(p.target, "#"); ok {
+		if !r.anchorNames[name] {
+			r.warnf("link to unknown anchor %q", p.target)
+			return
+		}
+		r.pdf.AddInternalLink(name, p.x, p.y, p.w, p.h)
+		return
+	}
+	r.pdf.AddExternalLink(p.target, p.x, p.y, p.w, p.h)
+}
+
+// setAnchor makes y on the current page the destination of internal links to
+// name. Only the first placement of a name counts.
+func (r *renderer) setAnchor(name string, y float64) {
+	if name == "" || r.anchorSet[name] {
+		return
+	}
+	r.anchorSet[name] = true
+	r.pdf.SetY(y)
+	r.pdf.SetAnchor(name)
+}
+
+// headingID returns the anchor name generated for a heading.
+func headingID(n *ast.Heading) string {
+	if v, ok := n.AttributeString("id"); ok {
+		if b, ok := v.([]byte); ok {
+			return string(b)
+		}
+	}
+	return ""
 }
 
 // markQuoteContent extends every open blockquote to cover y1..y2 on the
@@ -399,6 +543,9 @@ func (r *renderer) drawQuoteBar(q quoteSpan, x float64) {
 	r.setStrokeColor(r.st.Blockquote.BarColor)
 	for p := q.startPage; p <= q.endPage; p++ {
 		y1, y2 := r.st.Page.Margins.Top, r.st.Page.Height-r.st.Page.Margins.Bottom
+		if b, ok := r.pageBottoms[p]; ok {
+			y2 = b
+		}
 		if p == q.startPage {
 			y1 = q.startY
 		}
@@ -555,6 +702,7 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 			// as the start of what follows it.
 			r.ensureSpace(r.headingHeight(n, size) + r.st.Headings.SpaceAfter + r.keepWithNext(n.NextSibling()))
 			r.setBase(string(r.st.Headings.Font), size)
+			r.setAnchor(headingID(n), r.curY)
 		} else {
 			r.curY += r.lineHeight() + r.st.Headings.SpaceAfter
 			r.curX = r.st.Page.Margins.Left
@@ -621,12 +769,29 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 		}
 
 	case *ast.Link:
-		// Link text is rendered by its children; gopdf doesn't support clickable links easily.
+		// The children draw the link text; drawText makes it clickable.
+		if entering {
+			r.link = string(n.Destination)
+		} else {
+			r.link = ""
+		}
 
 	case *ast.AutoLink:
 		if entering {
 			url := string(n.URL(r.source))
+			r.link = autoLinkTarget(n, url)
 			r.writeWrappedText(url)
+			r.link = ""
+		}
+
+	case *ast.Image:
+		if entering {
+			r.drawImage(n)
+		}
+
+	case *east.FootnoteLink:
+		if entering {
+			r.footnoteRef(n.Index)
 		}
 
 	case *ast.List:
@@ -835,13 +1000,44 @@ func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, er
 		hasMono:       fonts["mono"] != nil,
 		hasFallback:   fonts["fallback"] != nil,
 		glyphs:        map[string]map[rune]bool{},
+		anchorNames:   map[string]bool{},
+		anchorSet:     map[string]bool{},
+		footnoteDefs:  map[int]*east.Footnote{},
+		fnSeen:        map[int]bool{},
+		pageBottoms:   map[int]float64{},
+		baseDir:       c.baseDir,
+		images:        map[string]*loadedImage{},
+		warn:          c.warn,
+		warned:        map[string]bool{},
 		onDraw:        onDraw,
 	}
 
 	r.setBase("regular", r.st.Body.FontSize)
 
-	md := goldmark.New(goldmark.WithExtensions(extension.Table))
+	md := goldmark.New(
+		goldmark.WithExtensions(extension.Table, extension.Footnote),
+		goldmark.WithParserOptions(parser.WithAutoHeadingID()),
+	)
 	doc := md.Parser().Parse(text.NewReader(mdBytes))
+
+	// Collect link targets before drawing, so links to later headings and
+	// footnotes can be made clickable.
+	_ = ast.Walk(doc, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch n := node.(type) {
+		case *ast.Heading:
+			if id := headingID(n); id != "" {
+				r.anchorNames[id] = true
+			}
+		case *east.Footnote:
+			r.footnoteDefs[n.Index] = n
+			r.anchorNames[fmt.Sprintf("fn:%d", n.Index)] = true
+			r.anchorNames[fmt.Sprintf("fnref:%d", n.Index)] = true
+		}
+		return ast.WalkContinue, nil
+	})
 
 	_ = ast.Walk(doc, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
 		// Children of code spans are rendered by the CodeSpan case.
@@ -850,19 +1046,38 @@ func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, er
 				return ast.WalkSkipChildren, nil
 			}
 		}
-		// Code blocks and table rows render their own content.
+		// Code blocks, table rows and images render their own content;
+		// footnote definitions are drawn at the bottom of the pages that
+		// reference them.
 		switch node.Kind() {
-		case ast.KindFencedCodeBlock, ast.KindCodeBlock, east.KindTableHeader, east.KindTableRow:
+		case ast.KindFencedCodeBlock, ast.KindCodeBlock, east.KindTableHeader, east.KindTableRow, ast.KindImage:
 			if entering {
 				r.renderNode(node, entering)
 			}
+			return ast.WalkSkipChildren, nil
+		case east.KindFootnoteList:
 			return ast.WalkSkipChildren, nil
 		}
 		r.renderNode(node, entering)
 		return ast.WalkContinue, nil
 	})
 
+	// Footnotes of the last page, and any that still did not fit.
+	r.flushFootnotes()
+	for len(r.fnDeferred) > 0 {
+		r.newPage()
+		r.flushFootnotes()
+	}
+	r.flushLink()
 	return r, nil
+}
+
+// autoLinkTarget returns the link target of an autolink.
+func autoLinkTarget(n *ast.AutoLink, url string) string {
+	if n.AutoLinkType == ast.AutoLinkEmail && !strings.HasPrefix(url, "mailto:") {
+		return "mailto:" + url
+	}
+	return url
 }
 
 // loadFonts registers the fonts with the PDF and returns each font's

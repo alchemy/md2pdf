@@ -14,6 +14,9 @@ Uses [goldmark](https://github.com/yuin/goldmark) for Markdown parsing and [gopd
 - Tables (GitHub-flavored) with column alignment, cell wrapping, inline formatting and `<br>` in cells;
   rows split across pages with the header repeated
 - Horizontal rules
+- Images (PNG, JPEG, GIF), scaled to fit the page
+- Clickable links: external URLs, e-mail addresses, and `#heading` links within the document
+- Footnotes (`text[^1]` … `[^1]: note`) at the bottom of the page that references them
 - Automatic page breaks, including inside long paragraphs, code blocks, and quotes
 - Bundled fonts (IBM Plex Sans, JetBrains Mono, DejaVu Sans fallback): identical output on every system
 - Characters missing from a font are drawn with a fallback font instead of disappearing
@@ -41,6 +44,26 @@ md2pdf input.md output.pdf --regular ./fonts/Regular.ttf --bold ./fonts/Bold.ttf
 Run `md2pdf -h` for the full flag list. The output file is written only after a
 successful conversion, so a failed run never leaves a broken PDF behind. Exit
 status is 0 on success, 1 on conversion or I/O errors, and 2 on usage errors.
+
+## Images, links and footnotes
+
+* **Images** are local PNG, JPEG or GIF files, resolved relative to the Markdown
+  file. Each image sits on its own line (aligned by the style's `image.align`),
+  shown at its natural size (96 DPI) or scaled down to fit the page. Remote
+  (`http…`) and unsupported (SVG, WebP) images are replaced by their alt text in
+  brackets, with a warning. In table cells, images show as their alt text.
+* **Links** are colored (`link.color`, optionally `link.underline`) and
+  clickable. `[text](#some-heading)` jumps to a heading; anchors are generated
+  from heading text the way GitHub does (`## Later section` → `#later-section`).
+  Links to unknown anchors are reported as warnings.
+* **Footnotes** use the common extension syntax (`text[^name]` and
+  `[^name]: note`). They are numbered in order of first reference, shown at the
+  bottom of the page that references them (size `footnotes.fontSize`), and the
+  reference and the note link to each other. A note that does not fit on its
+  page moves to the next one.
+
+Warnings (missing images, unknown anchors) are printed to stderr; the
+conversion still succeeds.
 
 ## Fonts
 
@@ -115,6 +138,10 @@ func main() {
     conv.Convert(in, out)
 }
 ```
+
+Use `md2pdf.WithBaseDir(dir)` to resolve relative image paths (the CLI uses the
+Markdown file's directory) and `md2pdf.WithWarnings(func(string))` to receive
+warnings.
 
 If no fonts are specified, the bundled fonts are used (`md2pdf.WithSystemFonts()` uses
 installed ones instead, and `md2pdf.WithFallbackFont(path)` replaces the fallback font).

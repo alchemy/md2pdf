@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"image"
+	"image/png"
 	"io"
 	"os"
 	"path/filepath"
@@ -211,5 +213,34 @@ func TestRunErrorPrefixOnce(t *testing.T) {
 	run([]string{input, filepath.Join(dir, "out.pdf"), "--regular", filepath.Join(dir, "missing.ttf")}, io.Discard, &stderr)
 	if got := stderr.String(); strings.Count(got, "md2pdf:") != 1 {
 		t.Errorf("stderr = %q, want a single md2pdf: prefix", got)
+	}
+}
+
+// Images are found next to the Markdown file whatever the working directory,
+// and problems are printed as warnings without failing the conversion.
+func TestRunImagesRelativeToInputAndWarnings(t *testing.T) {
+	dir := t.TempDir()
+	img := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pic.png"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(dir, "doc.md")
+	if err := os.WriteFile(input, []byte("![ok](pic.png)\n\n![gone](missing.png)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	if code := run([]string{input, filepath.Join(dir, "out.pdf")}, io.Discard, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	got := stderr.String()
+	if strings.Contains(got, "pic.png") {
+		t.Errorf("pic.png should load relative to the input file: %s", got)
+	}
+	if !strings.Contains(got, "md2pdf: warning: image \"missing.png\"") {
+		t.Errorf("missing image not reported: %q", got)
 	}
 }

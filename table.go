@@ -1,6 +1,7 @@
 package md2pdf
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/yuin/goldmark/ast"
@@ -145,7 +146,9 @@ func (r *renderer) renderTableRow(row ast.Node, header bool) {
 	startY := r.curY
 	for first := 0; first < total; {
 		n := total - first
-		fit := int((r.pageBottom() - r.curY - 2*pad + 1e-6) / lh)
+		// Leave room for the footnotes this row references.
+		notes := r.footnoteSpace(rowFootnotes(cells, first, total))
+		fit := int((r.pageBottom() - notes - r.curY - 2*pad + 1e-6) / lh)
 		if fit < n {
 			// Already at the top of a page (below the header)? Then moving
 			// cannot help: split. Otherwise move unless the row is too tall
@@ -161,6 +164,9 @@ func (r *renderer) renderTableRow(row ast.Node, header bool) {
 				n -= minSplitLines - rest
 			}
 		}
+		for _, idx := range rowFootnotes(cells, first, first+n) {
+			r.placeFootnote(idx, r.curY+float64(n)*lh+2*pad)
+		}
 		r.drawRowSlice(cells, header, first, n, lh)
 		first += n
 		if first < total {
@@ -172,6 +178,21 @@ func (r *renderer) renderTableRow(row ast.Node, header bool) {
 	}
 	r.curX = r.blockLeft()
 	r.setFont(string(FontRegular), r.st.Body.FontSize)
+}
+
+// rowFootnotes returns the footnotes referenced in lines [first, last) of a row.
+func rowFootnotes(cells [][]textLine, first, last int) []int {
+	var idxs []int
+	for _, lines := range cells {
+		for i := first; i < last && i < len(lines); i++ {
+			for _, f := range lines[i].frags {
+				if f.footnote > 0 {
+					idxs = append(idxs, f.footnote)
+				}
+			}
+		}
+	}
+	return idxs
 }
 
 // tableNewPage continues the table on a new page, repeating the header row
@@ -214,8 +235,14 @@ func (r *renderer) drawRowSlice(cells [][]textLine, header bool, first, n int, l
 				lx = x + colW - pad - ln.width
 			}
 			for _, f := range ln.frags {
+				lineY := rowY + pad + float64(i-first)*lh
+				if f.footnote > 0 {
+					r.setAnchor(fmt.Sprintf("fnref:%d", f.footnote), lineY)
+				}
 				r.setFont(f.style, f.size)
-				r.drawText(lx+f.x, rowY+pad+float64(i-first)*lh, f.text)
+				r.link, r.raise = f.link, f.raise
+				r.drawText(lx+f.x, lineY, f.text)
+				r.link, r.raise = "", 0
 			}
 		}
 		x += colW

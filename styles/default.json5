@@ -67,4 +67,17 @@
     color: "#b4b4b4",
     thickness: 1,
   },
+
+  link: {                  // links are clickable in the PDF
+    color: "#1a5fb4",
+    underline: false,
+  },
+
+  image: {                 // images sit on their own line, scaled to fit the page
+    align: "center",       // "left", "center" or "right"
+  },
+
+  footnotes: {             // shown at the bottom of the page that references them
+    fontSize: 9,
+  },
 }

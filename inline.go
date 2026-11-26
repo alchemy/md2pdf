@@ -2,48 +2,73 @@ package md2pdf
 
 import (
 	"bytes"
+	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/yuin/goldmark/ast"
+	east "github.com/yuin/goldmark/extension/ast"
 )
 
 // run is a piece of inline text in a single font, or a hard line break.
 type run struct {
-	text  string
-	style string
-	size  float64
-	brk   bool
+	text     string
+	style    string
+	size     float64
+	link     string  // link target, if the text is part of a link
+	raise    float64 // baseline shift (superscript)
+	footnote int     // footnote number, if the text is a footnote reference
+	brk      bool
 }
 
-// inlineRuns flattens the inline children of n into runs, keeping emphasis
-// and inline code formatting. style and size are those of the enclosing text.
+// inlineRuns flattens the inline children of n into runs, keeping emphasis,
+// inline code, links and footnote references. style and size are those of
+// the enclosing text.
 func (r *renderer) inlineRuns(n ast.Node, style string, size float64, out []run) []run {
+	return r.inlineRunsIn(n, style, size, "", out)
+}
+
+func (r *renderer) inlineRunsIn(n ast.Node, style string, size float64, link string, out []run) []run {
+	text := func(s, st string, sz float64) run { return run{text: s, style: st, size: sz, link: link} }
 	for c := n.FirstChild(); c != nil; c = c.NextSibling() {
 		switch c := c.(type) {
 		case *ast.Text:
-			out = append(out, run{text: string(c.Segment.Value(r.source)), style: style, size: size})
+			out = append(out, text(string(c.Segment.Value(r.source)), style, size))
 			switch {
 			case c.HardLineBreak():
 				out = append(out, run{brk: true})
 			case c.SoftLineBreak():
-				out = append(out, run{text: " ", style: style, size: size})
+				out = append(out, text(" ", style, size))
 			}
 		case *ast.String:
-			out = append(out, run{text: string(c.Value), style: style, size: size})
+			out = append(out, text(string(c.Value), style, size))
 		case *ast.CodeSpan:
-			out = append(out, run{text: r.codeSpanText(c), style: string(FontMono), size: size * r.st.Code.InlineScale})
+			out = append(out, text(r.codeSpanText(c), string(FontMono), size*r.st.Code.InlineScale))
 		case *ast.Emphasis:
-			out = r.inlineRuns(c, emphasize(style, c.Level), size, out)
+			out = r.inlineRunsIn(c, emphasize(style, c.Level), size, link, out)
+		case *ast.Link:
+			out = r.inlineRunsIn(c, style, size, string(c.Destination), out)
 		case *ast.AutoLink:
-			out = append(out, run{text: string(c.URL(r.source)), style: style, size: size})
+			url := string(c.URL(r.source))
+			rn := text(url, style, size)
+			rn.link = autoLinkTarget(c, url)
+			out = append(out, rn)
+		case *east.FootnoteLink:
+			out = append(out, run{
+				text: strconv.Itoa(c.Index), style: style,
+				size: size * supScale, raise: size * supRaise,
+				footnote: c.Index, link: fmt.Sprintf("#fn:%d", c.Index),
+			})
+		case *east.FootnoteBacklink:
+			// The footnote number links back instead.
 		case *ast.RawHTML:
 			if r.isLineBreakHTML(c) {
 				out = append(out, run{brk: true})
 			}
 		default:
-			// Links, images (alt text) and anything else: render the children.
-			out = r.inlineRuns(c, style, size, out)
+			// Images (alt text) and anything else: render the children.
+			out = r.inlineRunsIn(c, style, size, link, out)
 		}
 	}
 	return out
@@ -76,11 +101,14 @@ func (r *renderer) isLineBreakHTML(n *ast.RawHTML) bool {
 
 // piece is the part of a word that uses one font.
 type piece struct {
-	text  string
-	style string
-	size  float64
-	w     float64 // width without trailing whitespace
-	full  float64 // width including trailing whitespace
+	text     string
+	style    string
+	size     float64
+	link     string
+	raise    float64
+	footnote int
+	w        float64 // width without trailing whitespace
+	full     float64 // width including trailing whitespace
 }
 
 // word is a unit that is only broken across lines when it is wider than the
@@ -118,6 +146,7 @@ func (r *renderer) words(runs []run) []word {
 			trimmed := strings.TrimRight(s, " \t")
 			cur.pieces = append(cur.pieces, piece{
 				text: s, style: rn.style, size: rn.size,
+				link: rn.link, raise: rn.raise, footnote: rn.footnote,
 				w: r.textWidth(trimmed), full: r.textWidth(s),
 			})
 			if trimmed != s {
@@ -148,10 +177,13 @@ func measureWords(words []word) (minW, maxW float64) {
 
 // frag is text in one font placed at x on a line.
 type frag struct {
-	x     float64
-	text  string
-	style string
-	size  float64
+	x        float64
+	text     string
+	style    string
+	size     float64
+	link     string
+	raise    float64
+	footnote int
 }
 
 // textLine is one laid-out line of inline text.
@@ -164,10 +196,14 @@ type textLine struct {
 // add places p at the end of the line, merging it into the previous fragment
 // when the font is the same.
 func (l *textLine) add(p piece, text string, w, full float64) {
-	if n := len(l.frags); n > 0 && l.frags[n-1].style == p.style && l.frags[n-1].size == p.size {
+	if n := len(l.frags); n > 0 && l.frags[n-1].style == p.style && l.frags[n-1].size == p.size &&
+		l.frags[n-1].link == p.link && l.frags[n-1].raise == p.raise && l.frags[n-1].footnote == 0 && p.footnote == 0 {
 		l.frags[n-1].text += text
 	} else {
-		l.frags = append(l.frags, frag{x: l.end, text: text, style: p.style, size: p.size})
+		l.frags = append(l.frags, frag{
+			x: l.end, text: text, style: p.style, size: p.size,
+			link: p.link, raise: p.raise, footnote: p.footnote,
+		})
 	}
 	l.width = max(l.width, l.end+w)
 	l.end += full

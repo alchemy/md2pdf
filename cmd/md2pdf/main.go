@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -129,6 +130,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		opts = append(opts, md2pdf.WithStyle(style))
 	}
+
+	// Images are resolved next to the Markdown file; problems such as
+	// missing images are reported without stopping the conversion.
+	opts = append(opts,
+		md2pdf.WithBaseDir(filepath.Dir(inputPath)),
+		md2pdf.WithWarnings(func(msg string) { fmt.Fprintln(stderr, "md2pdf: warning:", msg) }),
+	)
 
 	in, err := os.Open(inputPath)
 	if err != nil {

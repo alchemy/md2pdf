@@ -35,6 +35,9 @@ type Style struct {
 	Blockquote BlockquoteStyle `json5:"blockquote"`
 	Table      TableStyle      `json5:"table"`
 	Rule       RuleStyle       `json5:"rule"`
+	Link       LinkStyle       `json5:"link"`
+	Image      ImageStyle      `json5:"image"`
+	Footnotes  FootnotesStyle  `json5:"footnotes"`
 }
 
 // PageStyle sets the paper size and margins.
@@ -118,6 +121,22 @@ type TableStyle struct {
 type RuleStyle struct {
 	Color     Color   `json5:"color"`
 	Thickness float64 `json5:"thickness"`
+}
+
+// LinkStyle decorates link text; links are clickable in the PDF.
+type LinkStyle struct {
+	Color     Color `json5:"color"`
+	Underline bool  `json5:"underline"`
+}
+
+// ImageStyle places images, which sit on their own line.
+type ImageStyle struct {
+	Align string `json5:"align"` // "left", "center" or "right"
+}
+
+// FootnotesStyle sets the text of footnotes at the bottom of the page.
+type FootnotesStyle struct {
+	FontSize float64 `json5:"fontSize"`
 }
 
 // FontStyle selects one of the converter's font files.
@@ -329,6 +348,13 @@ func (s *Style) Validate() error {
 	v.nonNegative("table.borderWidth", s.Table.BorderWidth)
 
 	v.nonNegative("rule.thickness", s.Rule.Thickness)
+
+	switch s.Image.Align {
+	case "left", "center", "right":
+	default:
+		v.add("image.align", "must be left, center or right; got %q", s.Image.Align)
+	}
+	v.positive("footnotes.fontSize", s.Footnotes.FontSize)
 
 	if len(v.errs) > 0 {
 		return errors.New("invalid style:\n  " + strings.Join(v.errs, "\n  "))

@@ -41,6 +41,8 @@ func TestDefaultStyleSetsEveryField(t *testing.T) {
 			for i := 0; i < v.NumField(); i++ {
 				walk(path+"."+v.Type().Field(i).Tag.Get("json5"), v.Field(i))
 			}
+		case reflect.Bool:
+			// false is a legitimate setting
 		default:
 			if v.IsZero() {
 				t.Errorf("%s is not set in styles/default.json5", strings.TrimPrefix(path, "."))
