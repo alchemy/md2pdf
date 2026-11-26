@@ -45,7 +45,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	boldItalic := fs.String("bold-italic", "", "bold-italic TTF `font`")
 	mono := fs.String("mono", "", "monospace TTF `font` for code (default: bundled JetBrains Mono)")
 	fallback := fs.String("fallback", "", "TTF `font` for characters the other fonts lack (default: bundled DejaVu Sans)")
-	systemFonts := fs.Bool("system-fonts", false, "use installed Noto Sans, DejaVu or Liberation instead of the bundled text fonts")
+	systemFonts := fs.Bool("system-fonts", false, "use installed Noto Sans, DejaVu, Liberation, Arial or Segoe UI instead of the bundled text fonts")
 	licenses := fs.Bool("licenses", false, "print the licenses of the bundled fonts")
 	styleArg := fs.String("style", "", "JSON5 style `file` or builtin style name (default: "+md2pdf.DefaultStyleName+")")
 	exportStyle := fs.String("export-style", "", "print the builtin style `name` as JSON5, to customize")

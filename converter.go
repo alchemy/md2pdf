@@ -51,7 +51,7 @@ func WithFallbackFont(path string) Option {
 }
 
 // WithSystemFonts makes the converter look for installed fonts (Noto Sans,
-// DejaVu or Liberation) instead of using the bundled text fonts.
+// DejaVu, Liberation, Arial or Segoe UI) instead of using the bundled text fonts.
 func WithSystemFonts() Option {
 	return func(c *Converter) { c.systemFonts = true }
 }

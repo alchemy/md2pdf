@@ -65,7 +65,7 @@ func (c *Converter) resolveFonts() (map[string][]byte, error) {
 	case c.systemFonts:
 		found := discoverFonts()
 		if found.regular == "" {
-			return nil, fmt.Errorf("md2pdf: no system TTF font found; install Noto Sans, DejaVu or Liberation, or drop the system fonts option")
+			return nil, fmt.Errorf("md2pdf: no system TTF font found; install Noto Sans, DejaVu or Liberation (Arial or Segoe UI on Windows), or drop the system fonts option")
 		}
 		paths["regular"], paths["bold"], paths["italic"], paths["bold-italic"] =
 			found.regular, found.bold, found.italic, found.boldItalic

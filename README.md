@@ -57,7 +57,7 @@ Override any of them with `--regular`, `--bold`, `--italic`, `--bold-italic`,
 `--mono` and `--fallback` (TrueType `.ttf` files; `.otf`, `.ttc` and variable
 fonts are not supported). If you give text fonts, `--regular` is required and
 missing styles fall back to it. `--system-fonts` uses installed Noto Sans,
-DejaVu or Liberation for text instead of the bundled fonts.
+DejaVu, Liberation, Arial or Segoe UI for text instead of the bundled fonts.
 
 ## Styles
 
