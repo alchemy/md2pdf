@@ -286,3 +286,83 @@ func TestSplitRowLeavesNoLoneLine(t *testing.T) {
 		t.Errorf("drew %d lines, want %d", got, capacity+1)
 	}
 }
+
+// fill returns n hard-broken lines of filler text.
+func fill(n int) string {
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "filler %d\\\n", i)
+	}
+	return b.String() + "\n"
+}
+
+// pagesOf returns the set of pages on which words with the given prefix were drawn.
+func pagesOf(calls []drawCall, prefix string) map[int]bool {
+	pages := map[int]bool{}
+	for _, c := range calls {
+		if strings.HasPrefix(strings.TrimSpace(c.text), prefix) {
+			pages[c.page] = true
+		}
+	}
+	return pages
+}
+
+// A row that fits on a page must not be split: splitting left a slice on the
+// next page with empty cells, which read as missing content.
+func TestRowThatFitsAPageIsNotSplit(t *testing.T) {
+	var cell strings.Builder
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&cell, "line%02d<br>", i)
+	}
+	md := fill(30) + "| Action | What it does | New? |\n|---|---|---|\n| `Deploy` | " + cell.String() + " | **Yes** |\n"
+
+	_, calls := renderForTest(t, md)
+
+	rowPages := pagesOf(calls, "line")
+	if len(rowPages) != 1 {
+		t.Fatalf("20-line row drawn across pages %v", rowPages)
+	}
+	var page int
+	for p := range rowPages {
+		page = p
+	}
+	for _, w := range []string{"Deploy", "Yes", "Action"} {
+		if c := findCall(t, calls, w); c.page != page {
+			t.Errorf("%q on page %d, row on page %d", w, c.page, page)
+		}
+	}
+	if n := len(pagesOf(calls, "Action")); n != 1 {
+		t.Errorf("header drawn on %d pages, want 1", n)
+	}
+}
+
+// A heading must not be left at the bottom of a page while its table moves on.
+func TestHeadingKeptWithTable(t *testing.T) {
+	var cell strings.Builder
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&cell, "line%02d<br>", i)
+	}
+	md := fill(28) + "## Actions\n\n| Action | What |\n|---|---|\n| x | " + cell.String() + " |\n"
+
+	_, calls := renderForTest(t, md)
+
+	heading, head := findCall(t, calls, "Actions"), findCall(t, calls, "Action")
+	if heading.page != head.page {
+		t.Errorf("heading on page %d, its table on page %d", heading.page, head.page)
+	}
+}
+
+// A heading that wraps onto several lines must not be split across pages,
+// and must keep at least the start of the following paragraph.
+func TestHeadingKeptTogetherWithNextText(t *testing.T) {
+	long := "## " + strings.Repeat("wrapping heading words ", 6) + "end\n\nbody text follows\n"
+	for lines := 36; lines <= 44; lines++ { // move the heading across the page end
+		_, calls := renderForTest(t, fill(lines)+long)
+		if pages := pagesOf(calls, "wrapping"); len(pages) != 1 {
+			t.Errorf("filler %d: heading split across pages %v", lines, pages)
+		}
+		if h, b := findCall(t, calls, "end"), findCall(t, calls, "body"); h.page != b.page {
+			t.Errorf("filler %d: heading on page %d, following text on page %d", lines, h.page, b.page)
+		}
+	}
+}

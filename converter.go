@@ -150,12 +150,13 @@ type renderer struct {
 	glyphs        map[string]map[rune]bool // per font slot: does it have the rune?
 
 	// Table state
-	tableLeft  float64          // x of the table's left edge
-	tableColW  []float64        // computed column widths
-	tableAlign []east.Alignment // column alignments
-	tableHead  ast.Node         // header row, repeated after page breaks
-	tableWords map[ast.Node][]word
-	tableTop   float64 // y where body rows start on the current page
+	tableLeft     float64          // x of the table's left edge
+	tableColW     []float64        // computed column widths
+	tableAlign    []east.Alignment // column alignments
+	tableHead     ast.Node         // header row, repeated after page breaks
+	tableWords    map[ast.Node][]word
+	tableHeadH    float64 // height of the header row
+	tableFreshTop float64 // y below a header drawn at the top of the current page
 
 	onDraw func(drawCall) // test hook; nil in production
 }
@@ -550,8 +551,10 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 			r.curY += r.st.Headings.SpaceBefore
 			r.curX = r.blockLeft()
 			size := r.headingSize(n.Level)
+			// Keep the whole heading, wrapped lines included, on the same page
+			// as the start of what follows it.
+			r.ensureSpace(r.headingHeight(n, size) + r.st.Headings.SpaceAfter + r.keepWithNext(n.NextSibling()))
 			r.setBase(string(r.st.Headings.Font), size)
-			r.ensureSpace(size * r.st.Body.LineHeight)
 		} else {
 			r.curY += r.lineHeight() + r.st.Headings.SpaceAfter
 			r.curX = r.st.Page.Margins.Left
@@ -718,6 +721,46 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 
 	case *ast.HTMLBlock:
 		// skip raw HTML
+	}
+}
+
+// headingHeight returns the height of heading n once wrapped to the page.
+func (r *renderer) headingHeight(n *ast.Heading, size float64) float64 {
+	font := string(r.st.Headings.Font)
+	width := r.st.Page.Width - r.st.Page.Margins.Right - r.blockLeft()
+	lines := r.layoutWords(r.words(r.inlineRuns(n, font, size, nil)), width)
+	r.setFont(r.baseStyle, r.baseSize) // measuring changed the current font
+	return float64(len(lines)) * size * r.st.Body.LineHeight
+}
+
+// keepWithNext returns how much of the block after a heading must fit on the
+// heading's page: a table's header and first row (or the first lines of a row
+// taller than a page), a code block's first lines, or two lines of text.
+func (r *renderer) keepWithNext(next ast.Node) float64 {
+	lh := r.st.Body.FontSize * r.st.Body.LineHeight
+	switch n := next.(type) {
+	case nil:
+		return 0
+	case *east.Table:
+		r.startTable(n) // measures columns; the table is measured again when drawn
+		need := r.st.Body.ParagraphSpacing + r.tableHeadH
+		if r.tableHead != nil {
+			if body := r.tableHead.NextSibling(); body != nil {
+				pad := r.st.Table.CellPadding
+				bodyLines := int((r.pageBottom() - r.st.Page.Margins.Top - r.tableHeadH - 2*pad + 1e-6) / lh)
+				_, rows := r.layoutRow(body)
+				if rows > bodyLines {
+					rows = minSplitLines // too tall for any page: it splits anyway
+				}
+				need += float64(rows)*lh + 2*pad
+			}
+		}
+		r.setFont(r.baseStyle, r.baseSize)
+		return need
+	case *ast.FencedCodeBlock:
+		return r.st.Body.ParagraphSpacing + r.st.Code.Block.Padding + 2*r.st.Code.FontSize*r.st.Body.LineHeight
+	default:
+		return 2 * lh
 	}
 }
 

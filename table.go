@@ -12,7 +12,8 @@ func (r *renderer) startTable(table *east.Table) {
 	r.tableAlign = table.Alignments
 	r.tableLeft = r.blockLeft()
 	r.tableHead = nil
-	r.tableTop = -1
+	r.tableHeadH = 0
+	r.tableFreshTop = -1
 	r.tableWords = map[ast.Node][]word{}
 
 	numCols := len(table.Alignments)
@@ -43,6 +44,10 @@ func (r *renderer) startTable(table *east.Table) {
 	r.setFont(string(FontRegular), r.st.Body.FontSize)
 
 	r.tableColW = columnWidths(minW, maxW, r.st.Page.Width-r.tableLeft-r.st.Page.Margins.Right)
+	if r.tableHead != nil {
+		_, n := r.layoutRow(r.tableHead)
+		r.tableHeadH = float64(n)*r.st.Body.FontSize*r.st.Body.LineHeight + pad
+	}
 }
 
 // columnWidths distributes the available width among columns:
@@ -87,10 +92,8 @@ func columnWidths(minW, maxW []float64, avail float64) []float64 {
 	return w
 }
 
-const (
-	minSplitLines = 2 // a split row keeps at least this many lines on each page
-	maxKeepLines  = 6 // a first row up to this tall moves with the header rather than split
-)
+// minSplitLines is the fewest lines of a split row allowed on either page.
+const minSplitLines = 2
 
 // layoutRow wraps each cell of row to its column.
 func (r *renderer) layoutRow(row ast.Node) (cells [][]textLine, lines int) {
@@ -107,20 +110,30 @@ func (r *renderer) layoutRow(row ast.Node) (cells [][]textLine, lines int) {
 }
 
 // renderTableRow draws a header or body row. Cell text wraps within its
-// column. A row that does not fit in the space left on the page moves to the
-// next page, and a row taller than a whole page is split across pages. The
-// header row is repeated at the top of each new page.
+// column. A row that fits on a page is never split: if it does not fit in the
+// space left, it moves to the next page (taking the header along when it is
+// the first row). Only rows taller than a whole page are split, never leaving
+// fewer than minSplitLines lines on a page. The header row is repeated at the
+// top of each new page.
 func (r *renderer) renderTableRow(row ast.Node, header bool) {
 	pad := r.st.Table.CellPadding
 	lh := r.st.Body.FontSize * r.st.Body.LineHeight
+	top := r.st.Page.Margins.Top
 	cells, total := r.layoutRow(row)
 
-	// Keep the header on the same page as the first body row: all of it if
-	// the row is short, otherwise its first few lines.
-	if header && r.curY > r.tableTop && r.curY > r.st.Page.Margins.Top {
+	// Lines of a body row that fit on a new page, below the repeated header.
+	bodyLines := int((r.pageBottom() - top - r.tableHeadH - 2*pad + 1e-6) / lh)
+	pageLines := bodyLines
+	if header {
+		pageLines = int((r.pageBottom() - top - 2*pad + 1e-6) / lh)
+	}
+
+	// Start the header on the page where the first body row will start: with
+	// all of that row if it fits on a page, otherwise with its first lines.
+	if header && r.curY > top {
 		next := minSplitLines
 		if body := row.NextSibling(); body != nil {
-			if _, n := r.layoutRow(body); n <= maxKeepLines {
+			if _, n := r.layoutRow(body); n <= bodyLines {
 				next = n
 			}
 		}
@@ -129,15 +142,15 @@ func (r *renderer) renderTableRow(row ast.Node, header bool) {
 		}
 	}
 
-	pageLines := int((r.pageBottom() - r.st.Page.Margins.Top - 2*pad + 1e-6) / lh)
+	startY := r.curY
 	for first := 0; first < total; {
 		n := total - first
 		fit := int((r.pageBottom() - r.curY - 2*pad + 1e-6) / lh)
 		if fit < n {
-			// Split here if this is the first row on the page (moving it would
-			// leave the header alone) or if it is taller than a page anyway;
-			// otherwise move the whole row to the next page.
-			atTop := r.curY <= r.tableTop || r.curY <= r.st.Page.Margins.Top
+			// Already at the top of a page (below the header)? Then moving
+			// cannot help: split. Otherwise move unless the row is too tall
+			// for any page and enough of it fits here.
+			atTop := r.curY <= top+1e-6 || r.curY <= r.tableFreshTop+1e-6
 			if !atTop && (n <= pageLines || fit < minSplitLines) {
 				r.tableNewPage(header)
 				continue
@@ -154,8 +167,8 @@ func (r *renderer) renderTableRow(row ast.Node, header bool) {
 			r.tableNewPage(header)
 		}
 	}
-	if header {
-		r.tableTop = r.curY
+	if header && startY <= top+1e-6 {
+		r.tableFreshTop = r.curY // body rows here are at the top of a page
 	}
 	r.curX = r.blockLeft()
 	r.setFont(string(FontRegular), r.st.Body.FontSize)
@@ -165,7 +178,7 @@ func (r *renderer) renderTableRow(row ast.Node, header bool) {
 // before body rows.
 func (r *renderer) tableNewPage(header bool) {
 	r.newPage()
-	r.tableTop = r.curY
+	r.tableFreshTop = r.curY
 	if !header && r.tableHead != nil {
 		r.renderTableRow(r.tableHead, true)
 	}
