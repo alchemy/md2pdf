@@ -179,3 +179,37 @@ func TestRunStyleErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestRunLicenses(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--licenses"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	if !bytes.Equal(stdout.Bytes(), md2pdf.BundledFontLicenses()) {
+		t.Error("--licenses output differs from the bundled licenses")
+	}
+}
+
+// Without font flags the CLI works on any machine, using the bundled fonts.
+func TestRunBundledFontsAndFallbackFlag(t *testing.T) {
+	dir, input := writeInput(t)
+	for name, args := range map[string][]string{
+		"bundled":  {input, filepath.Join(dir, "a.pdf")},
+		"fallback": {input, filepath.Join(dir, "b.pdf"), "--fallback", testFont},
+	} {
+		var stderr bytes.Buffer
+		if code := run(args, io.Discard, &stderr); code != 0 {
+			t.Errorf("%s: exit %d: %s", name, code, stderr.String())
+		}
+	}
+}
+
+// Library errors already carry the "md2pdf:" prefix; it must appear once.
+func TestRunErrorPrefixOnce(t *testing.T) {
+	dir, input := writeInput(t)
+	var stderr bytes.Buffer
+	run([]string{input, filepath.Join(dir, "out.pdf"), "--regular", filepath.Join(dir, "missing.ttf")}, io.Discard, &stderr)
+	if got := stderr.String(); strings.Count(got, "md2pdf:") != 1 {
+		t.Errorf("stderr = %q, want a single md2pdf: prefix", got)
+	}
+}

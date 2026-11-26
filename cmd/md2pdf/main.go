@@ -17,6 +17,11 @@ import (
 const usage = `usage: md2pdf <input.md> <output.pdf> [flags]
        md2pdf --export-style <name> > mystyle.json5
        md2pdf --list-styles
+       md2pdf --licenses
+
+Text uses the bundled IBM Plex Sans and code the bundled JetBrains Mono;
+characters they lack come from the bundled DejaVu Sans. Use the font flags
+or --system-fonts to change this.
 
 Flags may appear before or after the file names.
 `
@@ -34,11 +39,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, usage)
 		fs.PrintDefaults()
 	}
-	regular := fs.String("regular", "", "regular TTF `font` (default: discovered system font)")
+	regular := fs.String("regular", "", "regular TTF `font` (default: bundled IBM Plex Sans)")
 	bold := fs.String("bold", "", "bold TTF `font`")
 	italic := fs.String("italic", "", "italic TTF `font`")
 	boldItalic := fs.String("bold-italic", "", "bold-italic TTF `font`")
-	mono := fs.String("mono", "", "monospace TTF `font` for code")
+	mono := fs.String("mono", "", "monospace TTF `font` for code (default: bundled JetBrains Mono)")
+	fallback := fs.String("fallback", "", "TTF `font` for characters the other fonts lack (default: bundled DejaVu Sans)")
+	systemFonts := fs.Bool("system-fonts", false, "use installed Noto Sans, DejaVu or Liberation instead of the bundled text fonts")
+	licenses := fs.Bool("licenses", false, "print the licenses of the bundled fonts")
 	styleArg := fs.String("style", "", "JSON5 style `file` or builtin style name (default: "+md2pdf.DefaultStyleName+")")
 	exportStyle := fs.String("export-style", "", "print the builtin style `name` as JSON5, to customize")
 	listStyles := fs.Bool("list-styles", false, "list builtin style names")
@@ -59,10 +67,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		files = append(files, fs.Arg(0))
 		args = fs.Args()[1:]
 	}
-	if *listStyles || *exportStyle != "" {
+	if *listStyles || *exportStyle != "" || *licenses {
 		if len(files) > 0 {
-			fmt.Fprintln(stderr, "md2pdf: --list-styles and --export-style take no file arguments")
+			fmt.Fprintln(stderr, "md2pdf: --list-styles, --export-style and --licenses take no file arguments")
 			return 2
+		}
+		if *licenses {
+			if _, err := stdout.Write(md2pdf.BundledFontLicenses()); err != nil {
+				return fail(stderr, err, 1)
+			}
+			return 0
 		}
 		if *listStyles {
 			for _, name := range md2pdf.BuiltinStyles() {
@@ -72,12 +86,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		src, err := md2pdf.BuiltinStyleSource(*exportStyle)
 		if err != nil {
-			fmt.Fprintf(stderr, "md2pdf: %v\n", err)
-			return 2
+			return fail(stderr, err, 2)
 		}
 		if _, err := stdout.Write(src); err != nil {
-			fmt.Fprintf(stderr, "md2pdf: %v\n", err)
-			return 1
+			return fail(stderr, err, 1)
 		}
 		return 0
 	}
@@ -99,25 +111,28 @@ func run(args []string, stdout, stderr io.Writer) int {
 		{*italic, md2pdf.WithItalicFont},
 		{*boldItalic, md2pdf.WithBoldItalicFont},
 		{*mono, md2pdf.WithMonoFont},
+		{*fallback, md2pdf.WithFallbackFont},
 	} {
 		if f.path != "" {
 			opts = append(opts, f.opt(f.path))
 		}
 	}
 
+	if *systemFonts {
+		opts = append(opts, md2pdf.WithSystemFonts())
+	}
+
 	if *styleArg != "" {
 		style, err := loadStyle(*styleArg)
 		if err != nil {
-			fmt.Fprintf(stderr, "md2pdf: %v\n", err)
-			return 1
+			return fail(stderr, err, 1)
 		}
 		opts = append(opts, md2pdf.WithStyle(style))
 	}
 
 	in, err := os.Open(inputPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "md2pdf: %v\n", err)
-		return 1
+		return fail(stderr, err, 1)
 	}
 	defer in.Close()
 
@@ -125,12 +140,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// empty or truncated output file behind.
 	var buf bytes.Buffer
 	if err := md2pdf.New(opts...).Convert(in, &buf); err != nil {
-		fmt.Fprintf(stderr, "md2pdf: %v\n", err)
-		return 1
+		return fail(stderr, err, 1)
 	}
 	if err := os.WriteFile(outputPath, buf.Bytes(), 0o644); err != nil {
-		fmt.Fprintf(stderr, "md2pdf: %v\n", err)
-		return 1
+		return fail(stderr, err, 1)
 	}
 	return 0
 }
@@ -154,4 +167,10 @@ func loadStyle(arg string) (*md2pdf.Style, error) {
 	}
 	return nil, fmt.Errorf("style %q: no such file or builtin style (builtin: %s)",
 		arg, strings.Join(md2pdf.BuiltinStyles(), ", "))
+}
+
+// fail reports err once prefixed with the program name and returns code.
+func fail(stderr io.Writer, err error, code int) int {
+	fmt.Fprintln(stderr, "md2pdf:", strings.TrimPrefix(err.Error(), "md2pdf: "))
+	return code
 }

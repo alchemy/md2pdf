@@ -8,14 +8,16 @@ Uses [goldmark](https://github.com/yuin/goldmark) for Markdown parsing and [gopd
 
 - Headings (h1-h6)
 - Bold, italic, and bold-italic text (including nested emphasis)
-- Inline code and fenced code blocks with background shading; long lines wrap
+- Inline code (sized to the surrounding text) and fenced code blocks with background shading; long lines wrap
 - Ordered and unordered lists (nested), honoring start numbers
 - Blockquotes (nested) with a side bar
-- Tables (GitHub-flavored) with column alignment and cell wrapping
+- Tables (GitHub-flavored) with column alignment, cell wrapping, inline formatting and `<br>` in cells;
+  rows split across pages with the header repeated
 - Horizontal rules
 - Automatic page breaks, including inside long paragraphs, code blocks, and quotes
-- Automatic system font discovery (Noto Sans, DejaVu, Liberation)
-- Custom TTF font support
+- Bundled fonts (IBM Plex Sans, JetBrains Mono, DejaVu Sans fallback): identical output on every system
+- Characters missing from a font are drawn with a fallback font instead of disappearing
+- Custom TTF fonts, or optionally the installed system fonts
 - Customizable styles (page size, margins, sizes, spacing, colors) via JSON5 files
 
 ## Installation
@@ -39,6 +41,23 @@ md2pdf input.md output.pdf --regular ./fonts/Regular.ttf --bold ./fonts/Bold.ttf
 Run `md2pdf -h` for the full flag list. The output file is written only after a
 successful conversion, so a failed run never leaves a broken PDF behind. Exit
 status is 0 on success, 1 on conversion or I/O errors, and 2 on usage errors.
+
+## Fonts
+
+By default md2pdf uses fonts compiled into the binary, so output is the same
+on Linux, macOS and Windows and does not depend on what is installed:
+
+| Use | Font |
+|---|---|
+| Text (regular, bold, italic, bold-italic) | IBM Plex Sans |
+| Code | JetBrains Mono |
+| Characters the above lack (e.g. `⇒ ✗ ─ │`) | DejaVu Sans |
+
+Override any of them with `--regular`, `--bold`, `--italic`, `--bold-italic`,
+`--mono` and `--fallback` (TrueType `.ttf` files; `.otf`, `.ttc` and variable
+fonts are not supported). If you give text fonts, `--regular` is required and
+missing styles fall back to it. `--system-fonts` uses installed Noto Sans,
+DejaVu or Liberation for text instead of the bundled fonts.
 
 ## Styles
 
@@ -97,7 +116,8 @@ func main() {
 }
 ```
 
-If no fonts are specified, the converter automatically discovers system-installed TTF fonts.
+If no fonts are specified, the bundled fonts are used (`md2pdf.WithSystemFonts()` uses
+installed ones instead, and `md2pdf.WithFallbackFont(path)` replaces the fallback font).
 
 Styles can be loaded from JSON5 or adjusted in code:
 
@@ -118,3 +138,8 @@ conv := md2pdf.New(md2pdf.WithStyle(style))
 ## License
 
 [MIT](LICENSE)
+
+The bundled fonts keep their own licenses, which allow redistribution and are
+included in [`fonts/`](fonts/) and printed by `md2pdf --licenses`: IBM Plex Sans and
+JetBrains Mono (SIL Open Font License 1.1) and DejaVu Sans (Bitstream Vera license).
+If you redistribute md2pdf, include those license texts.

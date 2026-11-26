@@ -34,7 +34,8 @@
   },
 
   code: {
-    fontSize: 10,          // inline code and code blocks
+    fontSize: 10,          // code blocks
+    inlineScale: 0.9,      // inline code size relative to the surrounding text
     tabWidth: 4,           // spaces per tab in code blocks
     block: {
       background: "#f0f0f0", // fenced blocks only; indented blocks are unshaded

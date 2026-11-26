@@ -1,0 +1,222 @@
+package md2pdf
+
+import (
+	"slices"
+
+	"github.com/yuin/goldmark/ast"
+	east "github.com/yuin/goldmark/extension/ast"
+)
+
+// startTable measures the table and prepares the state used to draw its rows.
+func (r *renderer) startTable(table *east.Table) {
+	r.tableAlign = table.Alignments
+	r.tableLeft = r.blockLeft()
+	r.tableHead = nil
+	r.tableTop = -1
+	r.tableWords = map[ast.Node][]word{}
+
+	numCols := len(table.Alignments)
+	if numCols == 0 {
+		r.tableColW = nil
+		return
+	}
+	pad := r.st.Table.CellPadding * 2
+	minW := make([]float64, numCols) // longest word in each column
+	maxW := make([]float64, numCols) // widest unwrapped line in each column
+
+	for row := table.FirstChild(); row != nil; row = row.NextSibling() {
+		style := string(FontRegular)
+		if row.Kind() == east.KindTableHeader {
+			style = string(r.st.Table.HeaderFont)
+			r.tableHead = row
+		}
+		col := 0
+		for cell := row.FirstChild(); cell != nil && col < numCols; cell = cell.NextSibling() {
+			words := r.words(r.inlineRuns(cell, style, r.st.Body.FontSize, nil))
+			r.tableWords[cell] = words
+			lo, hi := measureWords(words)
+			minW[col] = max(minW[col], lo+pad)
+			maxW[col] = max(maxW[col], hi+pad)
+			col++
+		}
+	}
+	r.setFont(string(FontRegular), r.st.Body.FontSize)
+
+	r.tableColW = columnWidths(minW, maxW, r.st.Page.Width-r.tableLeft-r.st.Page.Margins.Right)
+}
+
+// columnWidths distributes the available width among columns:
+//   - if every column fits unwrapped, the spare width is shared in proportion;
+//   - else, if every column can be as wide as its longest word, it is, and the
+//     rest is shared in proportion to how much each column would still grow;
+//   - else, columns with short words keep them whole, and only the columns
+//     with the longest words are narrowed (to a common cap) and break them.
+func columnWidths(minW, maxW []float64, avail float64) []float64 {
+	n := len(minW)
+	w := make([]float64, n)
+	var minTotal, maxTotal float64
+	for i := range n {
+		minTotal += minW[i]
+		maxTotal += maxW[i]
+	}
+	switch {
+	case maxTotal <= avail:
+		for i := range n {
+			w[i] = maxW[i] + (avail-maxTotal)*(maxW[i]/maxTotal)
+		}
+	case minTotal <= avail:
+		grow := maxTotal - minTotal
+		for i := range n {
+			w[i] = minW[i] + (avail-minTotal)*((maxW[i]-minW[i])/grow)
+		}
+	default:
+		sorted := slices.Clone(minW)
+		slices.Sort(sorted)
+		capW, used := 0.0, 0.0
+		for i, m := range sorted {
+			if used+m*float64(n-i) >= avail {
+				capW = (avail - used) / float64(n-i)
+				break
+			}
+			used += m
+		}
+		for i := range n {
+			w[i] = min(minW[i], capW)
+		}
+	}
+	return w
+}
+
+const (
+	minSplitLines = 2 // a split row keeps at least this many lines on each page
+	maxKeepLines  = 6 // a first row up to this tall moves with the header rather than split
+)
+
+// layoutRow wraps each cell of row to its column.
+func (r *renderer) layoutRow(row ast.Node) (cells [][]textLine, lines int) {
+	pad := r.st.Table.CellPadding
+	cells = make([][]textLine, len(r.tableColW))
+	lines = 1
+	col := 0
+	for cell := row.FirstChild(); cell != nil && col < len(cells); cell = cell.NextSibling() {
+		cells[col] = r.layoutWords(r.tableWords[cell], r.tableColW[col]-2*pad)
+		lines = max(lines, len(cells[col]))
+		col++
+	}
+	return cells, lines
+}
+
+// renderTableRow draws a header or body row. Cell text wraps within its
+// column. A row that does not fit in the space left on the page moves to the
+// next page, and a row taller than a whole page is split across pages. The
+// header row is repeated at the top of each new page.
+func (r *renderer) renderTableRow(row ast.Node, header bool) {
+	pad := r.st.Table.CellPadding
+	lh := r.st.Body.FontSize * r.st.Body.LineHeight
+	cells, total := r.layoutRow(row)
+
+	// Keep the header on the same page as the first body row: all of it if
+	// the row is short, otherwise its first few lines.
+	if header && r.curY > r.tableTop && r.curY > r.st.Page.Margins.Top {
+		next := minSplitLines
+		if body := row.NextSibling(); body != nil {
+			if _, n := r.layoutRow(body); n <= maxKeepLines {
+				next = n
+			}
+		}
+		if need := float64(total+next)*lh + 4*pad; r.curY+need > r.pageBottom() {
+			r.newPage()
+		}
+	}
+
+	pageLines := int((r.pageBottom() - r.st.Page.Margins.Top - 2*pad + 1e-6) / lh)
+	for first := 0; first < total; {
+		n := total - first
+		fit := int((r.pageBottom() - r.curY - 2*pad + 1e-6) / lh)
+		if fit < n {
+			// Split here if this is the first row on the page (moving it would
+			// leave the header alone) or if it is taller than a page anyway;
+			// otherwise move the whole row to the next page.
+			atTop := r.curY <= r.tableTop || r.curY <= r.st.Page.Margins.Top
+			if !atTop && (n <= pageLines || fit < minSplitLines) {
+				r.tableNewPage(header)
+				continue
+			}
+			n = max(fit, 1)
+			// Don't leave a lone line for the next page.
+			if rest := total - first - n; rest < minSplitLines && n > minSplitLines {
+				n -= minSplitLines - rest
+			}
+		}
+		r.drawRowSlice(cells, header, first, n, lh)
+		first += n
+		if first < total {
+			r.tableNewPage(header)
+		}
+	}
+	if header {
+		r.tableTop = r.curY
+	}
+	r.curX = r.blockLeft()
+	r.setFont(string(FontRegular), r.st.Body.FontSize)
+}
+
+// tableNewPage continues the table on a new page, repeating the header row
+// before body rows.
+func (r *renderer) tableNewPage(header bool) {
+	r.newPage()
+	r.tableTop = r.curY
+	if !header && r.tableHead != nil {
+		r.renderTableRow(r.tableHead, true)
+	}
+}
+
+// drawRowSlice draws lines [first, first+n) of every cell as one row box.
+func (r *renderer) drawRowSlice(cells [][]textLine, header bool, first, n int, lh float64) {
+	pad := r.st.Table.CellPadding
+	rowY := r.curY
+	rowH := float64(n)*lh + 2*pad
+	tableW := r.st.Page.Width - r.tableLeft - r.st.Page.Margins.Right
+
+	if header {
+		r.setFillColor(r.st.Table.HeaderBackground)
+		r.pdf.RectFromUpperLeftWithStyle(r.tableLeft, rowY, tableW, rowH, "F")
+		r.pdf.SetFillColor(0, 0, 0)
+	}
+
+	x := r.tableLeft
+	for col, lines := range cells {
+		colW := r.tableColW[col]
+		align := east.AlignLeft
+		if col < len(r.tableAlign) {
+			align = r.tableAlign[col]
+		}
+		for i := first; i < first+n && i < len(lines); i++ {
+			ln := lines[i]
+			lx := x + pad
+			switch align {
+			case east.AlignCenter:
+				lx = x + (colW-ln.width)/2
+			case east.AlignRight:
+				lx = x + colW - pad - ln.width
+			}
+			for _, f := range ln.frags {
+				r.setFont(f.style, f.size)
+				r.drawText(lx+f.x, rowY+pad+float64(i-first)*lh, f.text)
+			}
+		}
+		x += colW
+	}
+
+	r.pdf.SetLineWidth(r.st.Table.BorderWidth)
+	r.setStrokeColor(r.st.Table.BorderColor)
+	x = r.tableLeft
+	for _, colW := range r.tableColW {
+		r.pdf.RectFromUpperLeftWithStyle(x, rowY, colW, rowH, "D")
+		x += colW
+	}
+	r.pdf.SetStrokeColor(0, 0, 0)
+
+	r.markQuoteContent(rowY, rowY+rowH)
+	r.curY += rowH
+}

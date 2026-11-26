@@ -1,10 +1,103 @@
 package md2pdf
 
 import (
+	"bytes"
+	"embed"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
+
+// Bundled fonts, used unless other fonts are given:
+//   - IBM Plex Sans (regular, bold, italic, bold-italic) for text,
+//   - JetBrains Mono for code,
+//   - DejaVu Sans as fallback for characters the other fonts lack.
+//
+// They are compiled into the binary, so output is identical on every system.
+//
+//go:embed fonts/*.ttf fonts/LICENSE-*.txt
+var bundledFonts embed.FS
+
+const (
+	bundledRegular    = "fonts/IBMPlexSans-Regular.ttf"
+	bundledBold       = "fonts/IBMPlexSans-Bold.ttf"
+	bundledItalic     = "fonts/IBMPlexSans-Italic.ttf"
+	bundledBoldItalic = "fonts/IBMPlexSans-BoldItalic.ttf"
+	bundledMono       = "fonts/JetBrainsMono-Regular.ttf"
+	bundledFallback   = "fonts/DejaVuSans.ttf"
+)
+
+// BundledFontLicenses returns the license texts of the bundled fonts, which
+// must accompany any redistribution of the program.
+func BundledFontLicenses() []byte {
+	var buf bytes.Buffer
+	files, _ := fs.Glob(bundledFonts, "fonts/LICENSE-*.txt")
+	for _, f := range files {
+		data, _ := bundledFonts.ReadFile(f)
+		name := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(f), "LICENSE-"), ".txt")
+		fmt.Fprintf(&buf, "==== %s ====\n\n%s\n", name, bytes.TrimSpace(data))
+	}
+	return buf.Bytes()
+}
+
+// fontSlots lists the font slots in load order.
+var fontSlots = []string{"regular", "bold", "italic", "bold-italic", "mono", "fallback"}
+
+// resolveFonts returns the font data for each slot. Explicit font files win;
+// otherwise text fonts come from the system (when enabled) or the bundled
+// set, code uses the bundled mono font, and the bundled fallback covers
+// characters the chosen fonts lack. Slots without data fall back to regular.
+func (c *Converter) resolveFonts() (map[string][]byte, error) {
+	paths := map[string]string{
+		"regular": c.regularFontPath, "bold": c.boldFontPath, "italic": c.italicFontPath,
+		"bold-italic": c.boldItalicFontPath, "mono": c.monoFontPath, "fallback": c.fallbackFontPath,
+	}
+	bundled := map[string]string{}
+	userText := paths["regular"] != "" || paths["bold"] != "" || paths["italic"] != "" || paths["bold-italic"] != ""
+	switch {
+	case userText:
+		if paths["regular"] == "" {
+			return nil, fmt.Errorf("md2pdf: a regular font is required when bold or italic fonts are given")
+		}
+	case c.systemFonts:
+		found := discoverFonts()
+		if found.regular == "" {
+			return nil, fmt.Errorf("md2pdf: no system TTF font found; install Noto Sans, DejaVu or Liberation, or drop the system fonts option")
+		}
+		paths["regular"], paths["bold"], paths["italic"], paths["bold-italic"] =
+			found.regular, found.bold, found.italic, found.boldItalic
+		if paths["mono"] == "" {
+			paths["mono"] = found.mono
+		}
+	default:
+		bundled["regular"], bundled["bold"], bundled["italic"], bundled["bold-italic"] =
+			bundledRegular, bundledBold, bundledItalic, bundledBoldItalic
+	}
+	if paths["mono"] == "" {
+		bundled["mono"] = bundledMono
+	}
+	if paths["fallback"] == "" {
+		bundled["fallback"] = bundledFallback
+	}
+
+	data := map[string][]byte{}
+	for _, slot := range fontSlots {
+		var err error
+		switch {
+		case paths[slot] != "":
+			data[slot], err = os.ReadFile(paths[slot])
+		case bundled[slot] != "":
+			data[slot], err = bundledFonts.ReadFile(bundled[slot])
+		}
+		if err != nil {
+			return nil, fmt.Errorf("md2pdf: loading %s font: %w", slot, err)
+		}
+	}
+	return data, nil
+}
 
 // fontCandidate describes a set of font files for a specific font family.
 type fontCandidate struct {
@@ -70,7 +163,7 @@ func discoverFontsInDirs(dirs []string) fontCandidate {
 			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() && filepath.Ext(e.Name()) == ".ttf" {
+			if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".ttf") {
 				return fontCandidate{regular: filepath.Join(dir, e.Name())}
 			}
 		}

@@ -79,9 +79,10 @@ type HeadingSizes struct {
 
 // CodeStyle applies to inline code and code blocks.
 type CodeStyle struct {
-	FontSize float64        `json5:"fontSize"`
-	TabWidth int            `json5:"tabWidth"`
-	Block    CodeBlockStyle `json5:"block"`
+	FontSize    float64        `json5:"fontSize"`    // code blocks
+	InlineScale float64        `json5:"inlineScale"` // inline code size relative to the surrounding text
+	TabWidth    int            `json5:"tabWidth"`
+	Block       CodeBlockStyle `json5:"block"`
 }
 
 // CodeBlockStyle decorates fenced code blocks.
@@ -306,6 +307,9 @@ func (s *Style) Validate() error {
 	}
 
 	v.positive("code.fontSize", s.Code.FontSize)
+	if !(s.Code.InlineScale > 0 && s.Code.InlineScale <= 2) {
+		v.add("code.inlineScale", "must be > 0 and ≤ 2, got %g", s.Code.InlineScale)
+	}
 	if s.Code.TabWidth < 1 || s.Code.TabWidth > 16 {
 		v.add("code.tabWidth", "must be between 1 and 16, got %d", s.Code.TabWidth)
 	}

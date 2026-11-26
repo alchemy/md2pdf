@@ -1,7 +1,6 @@
 package md2pdf
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"strconv"
@@ -9,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/signintech/gopdf"
+	"github.com/signintech/gopdf/fontmaker/core"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
@@ -44,6 +44,18 @@ func WithBoldItalicFont(path string) Option {
 	return func(c *Converter) { c.boldItalicFontPath = path }
 }
 
+// WithFallbackFont sets the TTF font used for characters the other fonts
+// lack (default: the bundled DejaVu Sans).
+func WithFallbackFont(path string) Option {
+	return func(c *Converter) { c.fallbackFontPath = path }
+}
+
+// WithSystemFonts makes the converter look for installed fonts (Noto Sans,
+// DejaVu or Liberation) instead of using the bundled text fonts.
+func WithSystemFonts() Option {
+	return func(c *Converter) { c.systemFonts = true }
+}
+
 // WithStyle sets the layout and decoration style. The style is copied, so
 // later changes to s do not affect the converter. Default: DefaultStyle().
 func WithStyle(s *Style) Option {
@@ -61,6 +73,8 @@ type Converter struct {
 	monoFontPath       string
 	italicFontPath     string
 	boldItalicFontPath string
+	fallbackFontPath   string
+	systemFonts        bool
 }
 
 // New creates a new Converter with the given options.
@@ -101,7 +115,10 @@ type quoteBar struct {
 // can verify layout without parsing the generated PDF.
 type drawCall struct {
 	page  int
-	x, y  float64
+	x, y  float64 // y is the top of the line the text belongs to
+	slot  string  // font actually used ("fallback" for substituted characters)
+	top   float64 // y actually passed to the PDF, after baseline alignment
+	size  float64 // font size
 	width float64 // rendered width, excluding trailing whitespace
 	style string  // logical font style in effect
 	text  string
@@ -114,6 +131,10 @@ type renderer struct {
 	curX, curY float64
 	fontSize   float64
 	fontStyle  string // "regular", "bold", "italic", "bold-italic", "mono"
+	fontSlot   string // font file actually selected, after fallbacks
+	ascent     map[string]float64
+	baseStyle  string  // style of the current block's text, for baseline alignment
+	baseSize   float64 // size of the current block's text
 	page       int
 	lists      []listState
 	quoteDepth int // nesting depth of blockquotes
@@ -125,71 +146,157 @@ type renderer struct {
 	hasItalic     bool
 	hasBoldItalic bool
 	hasMono       bool
+	hasFallback   bool
+	glyphs        map[string]map[rune]bool // per font slot: does it have the rune?
 
 	// Table state
 	tableLeft  float64          // x of the table's left edge
 	tableColW  []float64        // computed column widths
 	tableAlign []east.Alignment // column alignments
+	tableHead  ast.Node         // header row, repeated after page breaks
+	tableWords map[ast.Node][]word
+	tableTop   float64 // y where body rows start on the current page
 
 	onDraw func(drawCall) // test hook; nil in production
+}
+
+// slotFor returns the loaded font used for style, applying fallbacks when
+// a style's font file was not provided.
+func (r *renderer) slotFor(style string) string {
+	switch style {
+	case "bold":
+		if r.hasBold {
+			return "bold"
+		}
+	case "italic":
+		if r.hasItalic {
+			return "italic"
+		}
+	case "bold-italic":
+		if r.hasBoldItalic {
+			return "bold-italic"
+		}
+		if r.hasBold {
+			return "bold"
+		}
+	case "mono":
+		if r.hasMono {
+			return "mono"
+		}
+	}
+	return "regular"
 }
 
 func (r *renderer) setFont(style string, size float64) {
 	r.fontSize = size
 	r.fontStyle = style
-	switch style {
-	case "bold":
-		if r.hasBold {
-			_ = r.pdf.SetFont("bold", "", size)
-			return
-		}
-		_ = r.pdf.SetFont("regular", "", size)
-	case "italic":
-		if r.hasItalic {
-			_ = r.pdf.SetFont("italic", "", size)
-			return
-		}
-		_ = r.pdf.SetFont("regular", "", size)
-	case "bold-italic":
-		if r.hasBoldItalic {
-			_ = r.pdf.SetFont("bold-italic", "", size)
-			return
-		}
-		if r.hasBold {
-			_ = r.pdf.SetFont("bold", "", size)
-			return
-		}
-		_ = r.pdf.SetFont("regular", "", size)
-	case "mono":
-		if r.hasMono {
-			_ = r.pdf.SetFont("mono", "", size)
-			return
-		}
-		_ = r.pdf.SetFont("regular", "", size)
-	default:
-		_ = r.pdf.SetFont("regular", "", size)
-	}
+	r.fontSlot = r.slotFor(style)
+	_ = r.pdf.SetFont(r.fontSlot, "", size)
 }
 
+// setBase sets the font of the current block's text, which defines where the
+// baseline of each line sits.
+func (r *renderer) setBase(style string, size float64) {
+	r.baseStyle, r.baseSize = style, size
+	r.setFont(style, size)
+}
+
+// textWidth measures text in the current font, using the fallback font's
+// widths for characters the current font lacks.
 func (r *renderer) textWidth(text string) float64 {
-	w, _ := r.pdf.MeasureTextWidth(text)
+	w := 0.0
+	for _, seg := range r.fallbackSegments(text) {
+		if seg.fallback {
+			_ = r.pdf.SetFont("fallback", "", r.fontSize)
+		}
+		sw, _ := r.pdf.MeasureTextWidth(seg.text)
+		w += sw
+		if seg.fallback {
+			_ = r.pdf.SetFont(r.fontSlot, "", r.fontSize)
+		}
+	}
 	return w
 }
 
+// textSegment is a run of text drawn with the current font or the fallback.
+type textSegment struct {
+	text     string
+	fallback bool
+}
+
+// fallbackSegments splits s into runs the current font can draw and runs of
+// characters it lacks that the fallback font has.
+func (r *renderer) fallbackSegments(s string) []textSegment {
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii || !r.hasFallback || r.fontSlot == "fallback" {
+		return []textSegment{{text: s}}
+	}
+	var segs []textSegment
+	start, cur := 0, false
+	for i, ch := range s {
+		fb := !r.hasGlyph(r.fontSlot, ch) && r.hasGlyph("fallback", ch)
+		if i > start && fb != cur {
+			segs = append(segs, textSegment{s[start:i], cur})
+			start = i
+		}
+		cur = fb
+	}
+	return append(segs, textSegment{s[start:], cur})
+}
+
+// hasGlyph reports whether the font in slot has a glyph for ch.
+func (r *renderer) hasGlyph(slot string, ch rune) bool {
+	if ch < 0x80 {
+		return true
+	}
+	m := r.glyphs[slot]
+	if m == nil {
+		m = map[rune]bool{}
+		r.glyphs[slot] = m
+	}
+	ok, seen := m[ch]
+	if !seen {
+		if slot != r.fontSlot {
+			_ = r.pdf.SetFont(slot, "", r.fontSize)
+		}
+		ok, _ = r.pdf.IsCurrFontContainGlyph(ch)
+		if slot != r.fontSlot {
+			_ = r.pdf.SetFont(r.fontSlot, "", r.fontSize)
+		}
+		m[ch] = ok
+	}
+	return ok
+}
+
 func (r *renderer) lineHeight() float64 {
-	return r.fontSize * r.st.Body.LineHeight
+	return r.baseSize * r.st.Body.LineHeight
 }
 
 func (r *renderer) setFillColor(c Color) { r.pdf.SetFillColor(c.R, c.G, c.B) }
 
 func (r *renderer) setStrokeColor(c Color) { r.pdf.SetStrokeColor(c.R, c.G, c.B) }
 
+// pageBottom is the lowest y content may reach.
+func (r *renderer) pageBottom() float64 {
+	return r.st.Page.Height - r.st.Page.Margins.Bottom
+}
+
+func (r *renderer) newPage() {
+	r.pdf.AddPage()
+	r.page++
+	r.curY = r.st.Page.Margins.Top
+}
+
 // ensureSpace starts a new page if height does not fit above the bottom margin.
 func (r *renderer) ensureSpace(height float64) {
-	if r.curY+height > r.st.Page.Height-r.st.Page.Margins.Bottom {
-		r.pdf.AddPage()
-		r.page++
-		r.curY = r.st.Page.Margins.Top
+	if r.curY+height > r.pageBottom() {
+		r.newPage()
 	}
 }
 
@@ -227,22 +334,44 @@ func (r *renderer) newLine() {
 	r.ensureSpace(r.lineHeight())
 }
 
-// drawText places s with its upper-left corner at (x, y) in the current font.
+// drawText places s on the line whose top is y, in the current font. Text in
+// a different font or size than the block's (such as inline code) is shifted
+// so that all text on the line shares the same baseline.
+//
+// Characters the current font lacks are drawn with the fallback font.
 func (r *renderer) drawText(x, y float64, s string) {
-	if r.onDraw != nil {
-		r.onDraw(drawCall{
-			page:  r.page,
-			x:     x,
-			y:     y,
-			width: r.textWidth(strings.TrimRight(s, " \t")),
-			style: r.fontStyle,
-			text:  s,
-		})
+	baseline := y + r.ascent[r.slotFor(r.baseStyle)]*r.baseSize
+	for _, seg := range r.fallbackSegments(s) {
+		slot := r.fontSlot
+		if seg.fallback {
+			slot = "fallback"
+			_ = r.pdf.SetFont(slot, "", r.fontSize)
+		}
+		top := baseline - r.ascent[slot]*r.fontSize
+		w, _ := r.pdf.MeasureTextWidth(seg.text)
+		if r.onDraw != nil {
+			tw, _ := r.pdf.MeasureTextWidth(strings.TrimRight(seg.text, " \t"))
+			r.onDraw(drawCall{
+				page:  r.page,
+				x:     x,
+				y:     y,
+				slot:  slot,
+				top:   top,
+				size:  r.fontSize,
+				width: tw,
+				style: r.fontStyle,
+				text:  seg.text,
+			})
+		}
+		r.pdf.SetX(x)
+		r.pdf.SetY(top)
+		_ = r.pdf.Cell(nil, seg.text)
+		x += w
+		if seg.fallback {
+			_ = r.pdf.SetFont(r.fontSlot, "", r.fontSize)
+		}
 	}
-	r.pdf.SetX(x)
-	r.pdf.SetY(y)
-	_ = r.pdf.Cell(nil, s)
-	r.markQuoteContent(y, y+r.fontSize*1.2)
+	r.markQuoteContent(y, y+r.baseSize*1.2)
 }
 
 // markQuoteContent extends every open blockquote to cover y1..y2 on the
@@ -286,19 +415,6 @@ func (r *renderer) drawQuoteBar(q quoteSpan, x float64) {
 	r.pdf.SetStrokeColor(0, 0, 0)
 }
 
-// fitPrefix returns the byte length of the longest rune-aligned prefix of s
-// whose rendered width does not exceed avail.
-func (r *renderer) fitPrefix(s string, avail float64) int {
-	w := 0.0
-	for i, ch := range s {
-		w += r.textWidth(string(ch))
-		if w > avail {
-			return i
-		}
-	}
-	return len(s)
-}
-
 // writeWrappedText flows text from the current position, wrapping at word
 // boundaries and breaking words that are wider than a full line.
 func (r *renderer) writeWrappedText(text string) {
@@ -309,7 +425,7 @@ func (r *renderer) writeWrappedText(text string) {
 			r.newLine()
 		}
 		for word != "" && r.curX+fitW > right {
-			n := r.fitPrefix(word, right-r.curX)
+			n := r.breakPoint(word, right-r.curX)
 			if n == 0 {
 				if r.curX > r.lineStartX()+1 {
 					r.newLine()
@@ -346,7 +462,7 @@ func (r *renderer) wrapLines(text string, width float64) []string {
 			line = ""
 		}
 		for r.textWidth(strings.TrimRight(word, " \t")) > width {
-			n := r.fitPrefix(word, width)
+			n := r.breakPoint(word, width)
 			if n == 0 {
 				_, n = utf8.DecodeRuneInString(word)
 			}
@@ -379,174 +495,11 @@ func splitWords(s string) []string {
 	return words
 }
 
-// collectCellText extracts the plain-text content of a table cell.
-func (r *renderer) collectCellText(cell ast.Node) string {
-	var buf bytes.Buffer
-	for child := cell.FirstChild(); child != nil; child = child.NextSibling() {
-		r.collectText(child, &buf)
-	}
-	return buf.String()
-}
-
-func (r *renderer) collectText(node ast.Node, buf *bytes.Buffer) {
-	switch n := node.(type) {
-	case *ast.Text:
-		seg := n.Segment
-		buf.Write(r.source[seg.Start:seg.Stop])
-	case *ast.String:
-		buf.Write(n.Value)
-	case *ast.CodeSpan:
-		for child := n.FirstChild(); child != nil; child = child.NextSibling() {
-			r.collectText(child, buf)
-		}
-		return // don't recurse children again
-	}
-	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
-		r.collectText(child, buf)
-	}
-}
-
-// precomputeTableColumns measures every cell and returns column widths that fit
-// within the available page width. If the content fits, leftover space is
-// distributed proportionally. Otherwise each column keeps room for its longest
-// word (so short cells don't break mid-word) and the rest is shared in
-// proportion to how much each column would still like to grow.
-func (r *renderer) precomputeTableColumns(table *east.Table) []float64 {
-	numCols := len(table.Alignments)
-	if numCols == 0 {
-		return nil
-	}
-	maxW := make([]float64, numCols) // width of widest cell, unwrapped
-	minW := make([]float64, numCols) // width of longest single word
-
-	// Save/restore font state so measurement doesn't disturb rendering.
-	prevStyle, prevSize := r.fontStyle, r.fontSize
-	r.setFont("regular", r.st.Body.FontSize)
-
-	for row := table.FirstChild(); row != nil; row = row.NextSibling() {
-		col := 0
-		for cell := row.FirstChild(); cell != nil; cell = cell.NextSibling() {
-			if col >= numCols {
-				break
-			}
-			txt := r.collectCellText(cell)
-			w := r.textWidth(txt) + r.st.Table.CellPadding*2
-			if w > maxW[col] {
-				maxW[col] = w
-			}
-			for _, word := range strings.Fields(txt) {
-				if ww := r.textWidth(word) + r.st.Table.CellPadding*2; ww > minW[col] {
-					minW[col] = ww
-				}
-			}
-			col++
-		}
-	}
-	r.setFont(prevStyle, prevSize)
-
-	available := r.st.Page.Width - r.blockLeft() - r.st.Page.Margins.Right
-	total, minTotal := 0.0, 0.0
-	for i := range maxW {
-		total += maxW[i]
-		minTotal += minW[i]
-	}
-	switch {
-	case total <= available:
-		// Distribute leftover space proportionally.
-		extra := available - total
-		for i := range maxW {
-			maxW[i] += extra * (maxW[i] / total)
-		}
-	case minTotal <= available:
-		// Keep every column at least as wide as its longest word.
-		extra := available - minTotal
-		want := total - minTotal
-		for i := range maxW {
-			maxW[i] = minW[i] + extra*((maxW[i]-minW[i])/want)
-		}
-	default:
-		// Even single words don't fit: shrink proportionally.
-		for i := range maxW {
-			maxW[i] = maxW[i] / total * available
-		}
-	}
-	return maxW
-}
-
-// renderTableRow draws a header or body row. Cell text wraps within its
-// column, and the row grows tall enough for the cell with the most lines.
-func (r *renderer) renderTableRow(row ast.Node, header bool) {
-	style := string(FontRegular)
-	if header {
-		style = string(r.st.Table.HeaderFont)
-	}
-	r.setFont(style, r.st.Body.FontSize)
-	lh := r.lineHeight()
-
-	cells := make([][]string, len(r.tableColW))
-	maxLines := 1
-	col := 0
-	for cell := row.FirstChild(); cell != nil && col < len(r.tableColW); cell = cell.NextSibling() {
-		cells[col] = r.wrapLines(r.collectCellText(cell), r.tableColW[col]-r.st.Table.CellPadding*2)
-		if len(cells[col]) > maxLines {
-			maxLines = len(cells[col])
-		}
-		col++
-	}
-
-	rowH := float64(maxLines)*lh + r.st.Table.CellPadding*2
-	r.ensureSpace(rowH)
-	rowY := r.curY
-
-	if header {
-		r.setFillColor(r.st.Table.HeaderBackground)
-		r.pdf.RectFromUpperLeftWithStyle(r.tableLeft, rowY, r.st.Page.Width-r.tableLeft-r.st.Page.Margins.Right, rowH, "F")
-		r.pdf.SetFillColor(0, 0, 0)
-	}
-
-	x := r.tableLeft
-	for col, lines := range cells {
-		colW := r.tableColW[col]
-		align := east.AlignLeft
-		if col < len(r.tableAlign) {
-			align = r.tableAlign[col]
-		}
-		for i, ln := range lines {
-			tw := r.textWidth(ln)
-			var textX float64
-			switch align {
-			case east.AlignCenter:
-				textX = x + (colW-tw)/2
-			case east.AlignRight:
-				textX = x + colW - r.st.Table.CellPadding - tw
-			default:
-				textX = x + r.st.Table.CellPadding
-			}
-			r.drawText(textX, rowY+r.st.Table.CellPadding+float64(i)*lh, ln)
-		}
-		x += colW
-	}
-
-	r.pdf.SetLineWidth(r.st.Table.BorderWidth)
-	r.setStrokeColor(r.st.Table.BorderColor)
-	x = r.tableLeft
-	for _, colW := range r.tableColW {
-		r.pdf.RectFromUpperLeftWithStyle(x, rowY, colW, rowH, "D")
-		x += colW
-	}
-	r.pdf.SetStrokeColor(0, 0, 0)
-
-	r.markQuoteContent(rowY, rowY+rowH)
-	r.curY += rowH
-	r.curX = r.blockLeft()
-	r.setFont("regular", r.st.Body.FontSize)
-}
-
 // renderCode draws a code block line by line, wrapping lines wider than the
 // page. When shaded, the background is drawn per line so it follows the block
 // across page breaks.
 func (r *renderer) renderCode(lines *text.Segments, shaded bool) {
-	r.setFont("mono", r.st.Code.FontSize)
+	r.setBase("mono", r.st.Code.FontSize)
 	left := r.blockLeft()
 	boxW := r.st.Page.Width - left - r.st.Page.Margins.Right
 	textW := boxW - r.st.Code.Block.Padding*2
@@ -584,7 +537,7 @@ func (r *renderer) renderCode(lines *text.Segments, shaded bool) {
 	r.curY += pad
 
 	r.curX = r.st.Page.Margins.Left
-	r.setFont("regular", r.st.Body.FontSize)
+	r.setBase("regular", r.st.Body.FontSize)
 }
 
 func (r *renderer) renderNode(node ast.Node, entering bool) {
@@ -597,12 +550,12 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 			r.curY += r.st.Headings.SpaceBefore
 			r.curX = r.blockLeft()
 			size := r.headingSize(n.Level)
-			r.setFont(string(r.st.Headings.Font), size)
+			r.setBase(string(r.st.Headings.Font), size)
 			r.ensureSpace(size * r.st.Body.LineHeight)
 		} else {
 			r.curY += r.lineHeight() + r.st.Headings.SpaceAfter
 			r.curX = r.st.Page.Margins.Left
-			r.setFont("regular", r.st.Body.FontSize)
+			r.setBase("regular", r.st.Body.FontSize)
 		}
 
 	case *ast.Paragraph:
@@ -644,17 +597,12 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 
 	case *ast.CodeSpan:
 		if entering {
+			// Inline code is sized relative to the text around it (body,
+			// heading or table cell) and shares its baseline.
 			prevStyle := r.fontStyle
 			prevSize := r.fontSize
-			r.setFont("mono", r.st.Code.FontSize)
-			var buf bytes.Buffer
-			for child := n.FirstChild(); child != nil; child = child.NextSibling() {
-				if t, ok := child.(*ast.Text); ok {
-					seg := t.Segment
-					buf.Write(r.source[seg.Start:seg.Stop])
-				}
-			}
-			r.writeWrappedText(buf.String())
+			r.setFont("mono", prevSize*r.st.Code.InlineScale)
+			r.writeWrappedText(r.codeSpanText(n))
 			r.setFont(prevStyle, prevSize)
 		}
 
@@ -742,12 +690,9 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 	case *east.Table:
 		if entering {
 			r.curY += r.st.Body.ParagraphSpacing
-			r.tableAlign = n.Alignments
-			r.tableLeft = r.blockLeft()
-			r.tableColW = r.precomputeTableColumns(n)
+			r.startTable(n)
 		} else {
-			r.tableColW = nil
-			r.tableAlign = nil
+			r.tableColW, r.tableAlign, r.tableHead, r.tableWords = nil, nil, nil, nil
 			r.curY += r.st.Body.ParagraphSpacing
 			r.curX = r.st.Page.Margins.Left
 		}
@@ -765,7 +710,13 @@ func (r *renderer) renderNode(node ast.Node, entering bool) {
 	case *east.TableCell:
 		// Cell content is rendered by renderTableRow.
 
-	case *ast.HTMLBlock, *ast.RawHTML:
+	case *ast.RawHTML:
+		// <br> is the usual way to force a line break; other HTML is dropped.
+		if entering && r.isLineBreakHTML(n) {
+			r.newLine()
+		}
+
+	case *ast.HTMLBlock:
 		// skip raw HTML
 	}
 }
@@ -816,7 +767,12 @@ func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, er
 	})
 	pdf.AddPage()
 
-	if err := c.loadFonts(pdf); err != nil {
+	fonts, err := c.resolveFonts()
+	if err != nil {
+		return nil, err
+	}
+	ascent, err := loadFonts(pdf, fonts)
+	if err != nil {
 		return nil, err
 	}
 
@@ -828,15 +784,18 @@ func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, er
 		curY:          st.Page.Margins.Top,
 		fontSize:      st.Body.FontSize,
 		fontStyle:     string(FontRegular),
+		ascent:        ascent,
 		page:          1,
-		hasBold:       c.boldFontPath != "",
-		hasItalic:     c.italicFontPath != "",
-		hasBoldItalic: c.boldItalicFontPath != "",
-		hasMono:       c.monoFontPath != "",
+		hasBold:       fonts["bold"] != nil,
+		hasItalic:     fonts["italic"] != nil,
+		hasBoldItalic: fonts["bold-italic"] != nil,
+		hasMono:       fonts["mono"] != nil,
+		hasFallback:   fonts["fallback"] != nil,
+		glyphs:        map[string]map[rune]bool{},
 		onDraw:        onDraw,
 	}
 
-	r.setFont("regular", r.st.Body.FontSize)
+	r.setBase("regular", r.st.Body.FontSize)
 
 	md := goldmark.New(goldmark.WithExtensions(extension.Table))
 	doc := md.Parser().Parse(text.NewReader(mdBytes))
@@ -863,52 +822,23 @@ func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, er
 	return r, nil
 }
 
-func (c *Converter) loadFonts(pdf *gopdf.GoPdf) error {
-	// Use discovered system fonts for any paths not explicitly set.
-	if c.regularFontPath == "" {
-		found := discoverFonts()
-		if found.regular == "" {
-			return fmt.Errorf("md2pdf: no TTF font found; install Noto Sans or pass WithRegularFont()")
+// loadFonts registers the fonts with the PDF and returns each font's
+// ascender as a fraction of the font size.
+func loadFonts(pdf *gopdf.GoPdf, fonts map[string][]byte) (map[string]float64, error) {
+	ascent := map[string]float64{}
+	for _, slot := range fontSlots {
+		data := fonts[slot]
+		if data == nil {
+			continue
 		}
-		if c.regularFontPath == "" {
-			c.regularFontPath = found.regular
+		if err := pdf.AddTTFFontData(slot, data); err != nil {
+			return nil, fmt.Errorf("md2pdf: loading %s font: %w", slot, err)
 		}
-		if c.boldFontPath == "" {
-			c.boldFontPath = found.bold
+		var ttf core.TTFParser
+		if err := ttf.ParseFontData(data); err != nil {
+			return nil, fmt.Errorf("md2pdf: reading %s font metrics: %w", slot, err)
 		}
-		if c.italicFontPath == "" {
-			c.italicFontPath = found.italic
-		}
-		if c.boldItalicFontPath == "" {
-			c.boldItalicFontPath = found.boldItalic
-		}
-		if c.monoFontPath == "" {
-			c.monoFontPath = found.mono
-		}
+		ascent[slot] = float64(ttf.TypoAscender()) / float64(ttf.UnitsPerEm())
 	}
-
-	if err := pdf.AddTTFFont("regular", c.regularFontPath); err != nil {
-		return fmt.Errorf("md2pdf: loading regular font: %w", err)
-	}
-	if c.boldFontPath != "" {
-		if err := pdf.AddTTFFont("bold", c.boldFontPath); err != nil {
-			return fmt.Errorf("md2pdf: loading bold font: %w", err)
-		}
-	}
-	if c.italicFontPath != "" {
-		if err := pdf.AddTTFFont("italic", c.italicFontPath); err != nil {
-			return fmt.Errorf("md2pdf: loading italic font: %w", err)
-		}
-	}
-	if c.boldItalicFontPath != "" {
-		if err := pdf.AddTTFFont("bold-italic", c.boldItalicFontPath); err != nil {
-			return fmt.Errorf("md2pdf: loading bold-italic font: %w", err)
-		}
-	}
-	if c.monoFontPath != "" {
-		if err := pdf.AddTTFFont("mono", c.monoFontPath); err != nil {
-			return fmt.Errorf("md2pdf: loading mono font: %w", err)
-		}
-	}
-	return nil
+	return ascent, nil
 }
