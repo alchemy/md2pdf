@@ -17,6 +17,7 @@ Uses [goldmark](https://github.com/yuin/goldmark) for Markdown parsing and [gopd
 - Images (PNG, JPEG, GIF), scaled to fit the page
 - Clickable links: external URLs, e-mail addresses, and `#heading` links within the document
 - Footnotes (`text[^1]` … `[^1]: note`) at the bottom of the page that references them
+- Running headers and footers with page numbers, title and date
 - Automatic page breaks, including inside long paragraphs, code blocks, and quotes
 - Bundled fonts (IBM Plex Sans, JetBrains Mono, DejaVu Sans fallback): identical output on every system
 - Characters missing from a font are drawn with a fallback font instead of disappearing
@@ -64,6 +65,24 @@ status is 0 on success, 1 on conversion or I/O errors, and 2 on usage errors.
 
 Warnings (missing images, unknown anchors) are printed to stderr; the
 conversion still succeeds.
+
+## Headers, footers and page numbers
+
+Headers and footers are part of the style and are off by default. Each has
+`left`, `center` and `right` texts that may use `{page}`, `{pages}`, `{title}`
+and `{date}` (YYYY-MM-DD). `{title}` is the document's first `#` heading, or
+the `--title` flag. For example:
+
+```json5
+{
+  header: { left: "{title}", right: "{date}", rule: true, firstPage: false },
+  footer: { center: "Page {page} of {pages}" },
+}
+```
+
+They are drawn in the top and bottom page margins (`fontSize`, `color`,
+`spacing` from the body text, optional `rule`), so they never move the body;
+md2pdf reports an error if a margin is too small for them.
 
 ## Fonts
 
@@ -139,6 +158,7 @@ func main() {
 }
 ```
 
+`md2pdf.WithTitle(title)` sets `{title}` for headers and footers.
 Use `md2pdf.WithBaseDir(dir)` to resolve relative image paths (the CLI uses the
 Markdown file's directory) and `md2pdf.WithWarnings(func(string))` to receive
 warnings.

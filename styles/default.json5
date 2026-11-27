@@ -80,4 +80,31 @@
   footnotes: {             // shown at the bottom of the page that references them
     fontSize: 9,
   },
+
+  // Running header and footer, drawn in the top and bottom margins. Texts may
+  // use {page}, {pages}, {title} (the first # heading, or --title) and {date}.
+  // Empty texts are not drawn, so both are off by default. For example:
+  //   footer: { center: "{page} / {pages}" },
+  //   header: { left: "{title}", right: "{date}", rule: true, firstPage: false },
+  header: {
+    left: "",
+    center: "",
+    right: "",
+    fontSize: 9,
+    color: "#666666",
+    spacing: 12,           // distance between the header and the body text
+    rule: false,           // draw a line between them
+    firstPage: true,       // also on the first page
+  },
+
+  footer: {
+    left: "",
+    center: "",
+    right: "",
+    fontSize: 9,
+    color: "#666666",
+    spacing: 12,
+    rule: false,
+    firstPage: true,
+  },
 }

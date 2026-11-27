@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/signintech/gopdf"
@@ -71,6 +72,12 @@ func WithWarnings(f func(string)) Option {
 	return func(c *Converter) { c.warn = f }
 }
 
+// WithTitle sets the {title} used in headers and footers (default: the text
+// of the document's first level-1 heading).
+func WithTitle(title string) Option {
+	return func(c *Converter) { c.title = title }
+}
+
 // WithStyle sets the layout and decoration style. The style is copied, so
 // later changes to s do not affect the converter. Default: DefaultStyle().
 func WithStyle(s *Style) Option {
@@ -92,6 +99,8 @@ type Converter struct {
 	systemFonts        bool
 	baseDir            string
 	warn               func(string)
+	title              string
+	now                func() time.Time // for tests; nil means time.Now
 }
 
 // New creates a new Converter with the given options.
@@ -140,6 +149,7 @@ type drawCall struct {
 	style string  // logical font style in effect
 	link  string  // link target, if the text is a link
 	note  bool    // drawn in the footnote area at the page bottom
+	frame bool    // drawn as a running header or footer
 	text  string
 }
 
@@ -191,6 +201,8 @@ type renderer struct {
 	fnDeferred   []footnote   // footnotes that did not fit; go on the next page
 	fnReserve    float64      // height reserved at the page bottom for fnPage
 	inFootnotes  bool
+	inFurniture  bool // drawing headers and footers
+	title, date  string
 	pageBottoms  map[int]float64 // content bottom of finished pages
 
 	// Images
@@ -425,6 +437,7 @@ func (r *renderer) drawText(x, y float64, s string) {
 				style: r.fontStyle,
 				link:  r.link,
 				note:  r.inFootnotes,
+				frame: r.inFurniture,
 				text:  seg.text,
 			})
 		}
@@ -452,7 +465,7 @@ func (r *renderer) drawText(x, y float64, s string) {
 			_ = r.pdf.SetFont(r.fontSlot, "", r.fontSize)
 		}
 	}
-	if !r.inFootnotes {
+	if !r.inFootnotes && !r.inFurniture {
 		r.markQuoteContent(y, y+r.baseSize*1.2)
 	}
 }
@@ -1009,8 +1022,14 @@ func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, er
 		images:        map[string]*loadedImage{},
 		warn:          c.warn,
 		warned:        map[string]bool{},
+		title:         c.title,
 		onDraw:        onDraw,
 	}
+	now := time.Now
+	if c.now != nil {
+		now = c.now
+	}
+	r.date = now().Format("2006-01-02")
 
 	r.setBase("regular", r.st.Body.FontSize)
 
@@ -1030,6 +1049,9 @@ func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, er
 		case *ast.Heading:
 			if id := headingID(n); id != "" {
 				r.anchorNames[id] = true
+			}
+			if n.Level == 1 && r.title == "" {
+				r.title = strings.TrimSpace(plainText(r, n))
 			}
 		case *east.Footnote:
 			r.footnoteDefs[n.Index] = n
@@ -1069,6 +1091,7 @@ func (c *Converter) render(mdBytes []byte, onDraw func(drawCall)) (*renderer, er
 		r.flushFootnotes()
 	}
 	r.flushLink()
+	r.drawHeadersFooters()
 	return r, nil
 }
 

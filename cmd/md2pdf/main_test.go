@@ -244,3 +244,16 @@ func TestRunImagesRelativeToInputAndWarnings(t *testing.T) {
 		t.Errorf("missing image not reported: %q", got)
 	}
 }
+
+func TestRunTitleFlag(t *testing.T) {
+	dir, input := writeInput(t)
+	style := filepath.Join(dir, "s.json5")
+	if err := os.WriteFile(style, []byte(`{ header: { center: "{title}" }, footer: { center: "{page}/{pages}" } }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	args := []string{input, filepath.Join(dir, "out.pdf"), "--style", style, "--title", "Custom title"}
+	if code := run(args, io.Discard, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+}

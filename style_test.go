@@ -39,6 +39,9 @@ func TestDefaultStyleSetsEveryField(t *testing.T) {
 				return // black (#000000) is a legitimate color
 			}
 			for i := 0; i < v.NumField(); i++ {
+				if v.Type() == reflect.TypeFor[PageTextStyle]() && v.Field(i).Kind() == reflect.String {
+					continue // empty header/footer texts mean "off"
+				}
 				walk(path+"."+v.Type().Field(i).Tag.Get("json5"), v.Field(i))
 			}
 		case reflect.Bool:

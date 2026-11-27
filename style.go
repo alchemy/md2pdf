@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,6 +39,8 @@ type Style struct {
 	Link       LinkStyle       `json5:"link"`
 	Image      ImageStyle      `json5:"image"`
 	Footnotes  FootnotesStyle  `json5:"footnotes"`
+	Header     PageTextStyle   `json5:"header"`
+	Footer     PageTextStyle   `json5:"footer"`
 }
 
 // PageStyle sets the paper size and margins.
@@ -138,6 +141,30 @@ type ImageStyle struct {
 type FootnotesStyle struct {
 	FontSize float64 `json5:"fontSize"`
 }
+
+// PageTextStyle is a running header or footer, drawn in the top or bottom
+// page margin. Left, Center and Right may use the placeholders {page},
+// {pages}, {title} and {date}; empty texts are not drawn.
+type PageTextStyle struct {
+	Left      string  `json5:"left"`
+	Center    string  `json5:"center"`
+	Right     string  `json5:"right"`
+	FontSize  float64 `json5:"fontSize"`
+	Color     Color   `json5:"color"`
+	Spacing   float64 `json5:"spacing"`   // distance between it and the body text
+	Rule      bool    `json5:"rule"`      // line between it and the body text
+	FirstPage bool    `json5:"firstPage"` // also draw it on the first page
+}
+
+func (s PageTextStyle) empty() bool { return s.Left == "" && s.Center == "" && s.Right == "" }
+
+// height is the space the text and its spacing take in the margin.
+func (s PageTextStyle) height(lineHeight float64) float64 { return s.FontSize*lineHeight + s.Spacing }
+
+// placeholderRe matches {name} in header and footer texts.
+var placeholderRe = regexp.MustCompile(`\{([A-Za-z]+)\}`)
+
+var placeholders = map[string]bool{"page": true, "pages": true, "title": true, "date": true}
 
 // FontStyle selects one of the converter's font files.
 type FontStyle string
@@ -355,6 +382,26 @@ func (s *Style) Validate() error {
 		v.add("image.align", "must be left, center or right; got %q", s.Image.Align)
 	}
 	v.positive("footnotes.fontSize", s.Footnotes.FontSize)
+
+	for _, pt := range []struct {
+		name   string
+		s      PageTextStyle
+		margin float64
+	}{{"header", s.Header, p.Margins.Top}, {"footer", s.Footer, p.Margins.Bottom}} {
+		v.positive(pt.name+".fontSize", pt.s.FontSize)
+		v.nonNegative(pt.name+".spacing", pt.s.Spacing)
+		for field, text := range map[string]string{"left": pt.s.Left, "center": pt.s.Center, "right": pt.s.Right} {
+			for _, m := range placeholderRe.FindAllStringSubmatch(text, -1) {
+				if !placeholders[m[1]] {
+					v.add(pt.name+"."+field, "unknown placeholder %s (use {page}, {pages}, {title} or {date})", m[0])
+				}
+			}
+		}
+		if h := pt.s.height(s.Body.LineHeight); !pt.s.empty() && h > pt.margin {
+			v.add(pt.name, "needs %.4gpt but the %s margin is %.4gpt; enlarge page.margins or reduce fontSize/spacing",
+				h, map[string]string{"header": "top", "footer": "bottom"}[pt.name], pt.margin)
+		}
+	}
 
 	if len(v.errs) > 0 {
 		return errors.New("invalid style:\n  " + strings.Join(v.errs, "\n  "))
